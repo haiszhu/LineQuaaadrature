@@ -266,7 +266,7 @@ contains
 
   subroutine linepot16_build_ssq_weights_r64( &
       m, tx, nquad, sbdnp, nq, sxbd0, tgl, legmat, transform_hi, transform_lo, &
-      rfc, troot, w1, w3, w5, weff1, weff3, weff5, max_power, w7, weff7, correction)
+      rfc, troot, w1, w3, w5, weff1, weff3, weff5, max_power, w7, weff7, correction, real_limit_tol)
     ! RRQ's build_ssq_weights_r64 with the level choice of every pair.
     ! troot is the complex root of |edge(t) - target|^2 from rootfinder16.
     ! rfc(e,i) = 0..3 is the coarsest level L1-L4 (nq/nquad subpanels) whose
@@ -290,6 +290,10 @@ contains
     ! root. Only w1 and weff1 are built there. For all other pairs the
     ! correction is zero and direct weights follow the usual rules.
     ! Its first dimension selects the highest power (1,2,3 -> 3,5,7).
+    ! With correction and power 7, a positive real_limit_tol opts into the
+    ! real limit for polished exterior roots with |Im(z)| below the tolerance.
+    ! Return a real troot, w1 and weff1 only, with zero complex corrections.
+    ! The caller then applies the real exterior Taylor moments.
     integer(int64), intent(in) :: m, nquad, sbdnp, nq(4)
     real(real64), intent(in) :: tx(3,m), sxbd0(3,nquad,sbdnp), tgl(nquad), legmat(nquad,nquad)
     real(real64), intent(in) :: transform_hi(nquad,nquad), transform_lo(nquad,nquad)
@@ -300,11 +304,12 @@ contains
     integer, intent(in), optional :: max_power
     real(real64), intent(inout), optional :: w7(nquad,sbdnp,m), weff7(nquad,sbdnp,m)
     complex(real64), intent(out), optional :: correction(:,:,:)
+    real(real64), intent(in), optional :: real_limit_tol
     ! RRQ refines with the first 16 Legendre coefficients.
     integer(int64), parameter :: max_coefficients = 16
     real(real64) :: sx(nquad,3,sbdnp), coeff(min(nquad,max_coefficients),3,sbdnp), lambda(nquad)
     real(real64) :: relative(nquad,3), moments(nquad,2), i5(nquad), i7(nquad), dist(nquad)
-    real(real64) :: rho, inverse_major, inverse_minor, position, local, panels(4), nan
+    real(real64) :: rho, inverse_major, inverse_minor, position, local, panels(4), nan, tol
     complex(real64) :: tinit(sbdnp,m), z, offset(nquad), inverse(nquad), q(nquad), s0, x(3), dx(3), step
     integer(int64) :: ifconv(sbdnp,m), nc, e, i, j, k, segment, status
 #ifdef LINEPOT16_APPLE_SME
@@ -340,6 +345,8 @@ contains
           error stop 'linepot16_build_ssq_weights_r64: correction needs ((max_power-1)/2,edges,targets), max_power=3,5,7'
       correction = 0
     end if
+    tol = 0
+    if (present(real_limit_tol) .and. present(correction) .and. power == 7) tol = max(0._real64,real_limit_tol)
     direct_power = power
     nan = ieee_value(nan,ieee_quiet_nan)
     nc = min(nquad,max_coefficients)
@@ -439,10 +446,13 @@ contains
 #ifdef LINEPOT16_LINUX_X86
         end if
 #endif
+        if (tol > 0) then
+          if (abs(real(z,real64)) > 1 .and. abs(aimag(z)) < tol) z = real(z,real64)
+        end if
         troot(e,i) = z
         if (power == 0) cycle
-        ! Real exterior roots still need direct weights through the requested power.
-        if (present(correction)) direct_power = merge(1,power,aimag(z) /= 0)
+        ! Real exterior roots use direct weights unless the caller handles the limit.
+        if (present(correction)) direct_power = merge(1,power,aimag(z) /= 0 .or. (tol > 0 .and. abs(real(z,real64)) > 1))
         if (direct_power == 7) then
           call rsqrt_pow_integrals_r64(z,nquad,moments(:,1),moments(:,2),i5,status,max_power=direct_power,i7=i7)
         else
@@ -463,10 +473,14 @@ contains
       i2 = ssq(2,last)
       roots = [troot(e,i),troot(e2,i2)]
       call polish_neon(nquad,tx(:,i),sxbd0(:,:,e),tx(:,i2),sxbd0(:,:,e2),tgl,lambda,roots)
+      if (tol > 0) then
+        where (abs(real(roots,real64)) > 1 .and. abs(aimag(roots)) < tol) roots = real(roots,real64)
+      end if
       troot(e,i) = roots(1)
       if (first < last) troot(e2,i2) = roots(2)
 #ifdef SSQMOMENTS16_APPLE_NEON
-      if (present(correction) .and. first < last) then
+      ! A pair containing a real-limit lane needs the per-root path below.
+      if (present(correction) .and. first < last .and. (tol == 0 .or. all(aimag(roots) /= 0))) then
         if (remainder_neon(nquad,roots,tgl,transform_hi,transform_lo,depth,pair1,pair_k) /= 0) then
           do lane = 1, 2
             e = ssq(1,first+lane-1)
@@ -500,7 +514,7 @@ contains
         ! Odd tail or a pair outside the NEON domain.
         do lane = 1, last-first+1
           z = roots(lane)
-          if (present(correction)) direct_power = merge(1,power,aimag(z) /= 0)
+          if (present(correction)) direct_power = merge(1,power,aimag(z) /= 0 .or. (tol > 0 .and. abs(real(z,real64)) > 1))
           call rsqrt_pow_integrals_r64(z,nquad,moments(:,1),moments(:,2),i5,status,max_power=direct_power,i7=i7)
           if (status /= 0) error stop 'linepot16_build_ssq_weights_r64: single moments failed'
           call store_weights(ssq(1,first+lane-1),ssq(2,first+lane-1),z)
@@ -520,7 +534,7 @@ contains
       call rsqrt_pow_integrals_apply_gl_transform_r64(nquad,transform_hi,transform_lo,moments)
       dist = abs(tgl-z)
       w1(:,e,i) = moments(:,1)*dist
-      if (present(correction) .and. direct_power == 1) then
+      if (present(correction) .and. direct_power == 1 .and. aimag(z) /= 0) then
         call rsqrt_pow_remainder_moments_r64(z,nquad,tgl,w1(:,e,i),correction(:,e,i),status)
         if (status /= 0) error stop 'linepot16_build_ssq_weights_r64: remainder moments failed'
       end if

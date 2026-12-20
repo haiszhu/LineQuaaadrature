@@ -8,7 +8,7 @@ module line_ssq_moments
 #endif
   implicit none
   private
-  public :: rsqrt_pow_remainder_moments_r64
+  public :: rsqrt_pow_remainder_moments_r64, rsqrt_pow_exterior_remainder_r64
   public :: rsqrt_pow_integrals_r64, dual_rsqrt_pow_integrals_r64, rsqrt_pow_integrals_two_r64
   public :: rsqrt_pow_integrals_prepare_gl_transform_r64, rsqrt_pow_integrals_apply_gl_transform_r64
   public :: rsqrt_pow_integrals_apply_gl_transform_one_r64, dual_rsqrt_pow_integrals_two_r64
@@ -140,6 +140,40 @@ module line_ssq_moments
   end interface
 
 contains
+
+  ! Real exterior root a. For p=2*l+1 return the integral minus the w1
+  ! sum of y**j / |t-a|**p, j=0..p-2, with y=(t-a)/delta. These are
+  ! the Taylor terms left by l divisions by (t-a)**2. On the interval
+  ! |y| runs from 1 to 1+2/delta and its sign is constant.
+  subroutine rsqrt_pow_exterior_remainder_r64(a,n,tgl,w1,moments,ier)
+    real(real64), intent(in) :: a
+    integer(int64), intent(in) :: n
+    real(real64), intent(in) :: tgl(n),w1(n)
+    real(real64), intent(out) :: moments(0:,:)
+    integer(int64), intent(out) :: ier
+    real(real64) :: delta,sgn,yabs(n),term
+    integer :: l,p,j,q,depth
+
+    ier=1
+    depth=size(moments,2)
+    if(n<1.or.depth<1.or.size(moments,1)<2*depth.or..not.ieee_is_finite(a))return
+    ier=2
+    if(abs(a)<=1)return
+    delta=abs(a)-1
+    sgn=-sign(1._real64,a)
+    yabs=abs((tgl-a)/delta)
+    moments=0
+    do l=1,depth
+      p=2*l+1
+      do j=0,p-2
+        q=p-j-1
+        term=(1-(delta/(2+delta))**q)/q
+        term=term-sum(w1*yabs**(j-p))/delta
+        moments(j,l)=sgn**j*delta**(1-p)*term
+      end do
+    end do
+    ier=merge(0,3,all(ieee_is_finite(moments)))
+  end subroutine rsqrt_pow_exterior_remainder_r64
 
   ! Single nonreal root z=a+i*b on the reference interval [-1,1].
   ! w1(k) = rho(tgl(k)) * integral ell_k(t)/rho(t) dt, rho(t)=abs(t-z).
