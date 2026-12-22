@@ -346,10 +346,15 @@ static inline Complex newton_step(Series s)
 // The scalar solver of line_quad_root_refine_r64 from the seed z: 20 Newton
 // steps, then 20 Muller steps on the last three points, each stopping at
 // |dt| < tol. Returns the step count (21-40 for Muller) or 0 with a NaN root.
+// Past an edge's end, on the edge's own line, z meets its conjugate: the steps
+// near that double root stay at the rounding of x, above tol. The point after
+// the shortest one then is the root, if that step was under 1e-10; polish
+// refines it.
 static inline int scalar_refine(const threadgroup Pair *c, Vector t, thread Complex &z)
 {
     const Complex none = Complex{Pair{0, 0}, Pair{0, 0}}, one = Complex{Pair{1, 0}, Pair{0, 0}};
-    Complex tp = z, tpp = z, fp = none, fpp = none;
+    Complex tp = z, tpp = z, fp = none, fpp = none, best = z;
+    float shortest = 1e-10f;
     for (int k = 1; k <= 20; ++k) {
         const Series s = evaluate<true>(c, t, z);
         const Complex dt = newton_step(s);
@@ -358,7 +363,12 @@ static inline int scalar_refine(const threadgroup Pair *c, Vector t, thread Comp
         fp = s.f;
         tp = z;
         z = z + dt;
-        if (magnitude(dt) < tol) return k;
+        const float step = magnitude(dt);
+        if (step < tol) return k;
+        if (step < shortest) {
+            shortest = step;
+            best = z;
+        }
     }
     for (int k = 21; k <= 40; ++k) {
         const Complex f = evaluate<false>(c, t, z).f;
@@ -373,7 +383,16 @@ static inline int scalar_refine(const threadgroup Pair *c, Vector t, thread Comp
         fp = f;
         tp = z;
         z = z + dt;
-        if (magnitude(dt) < tol) return k;
+        const float step = magnitude(dt);
+        if (step < tol) return k;
+        if (step < shortest) {
+            shortest = step;
+            best = z;
+        }
+    }
+    if (shortest < 1e-10f) {
+        z = best;
+        return 40;
     }
     z = Complex{Pair{NAN, NAN}, Pair{NAN, NAN}};
     return 0;

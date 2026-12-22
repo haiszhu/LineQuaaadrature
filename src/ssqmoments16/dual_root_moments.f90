@@ -12,11 +12,7 @@ contains
 #endif
 
 #if defined(SSQMOMENTS16_APPLE_NEON) || defined(SSQMOMENTS16_LINUX_X86)
-#ifdef SSQMOMENTS16_LINUX_X86
-    if (.not.compute_grad_moments .and. ssqmoments16_avx2_available() /= 0) then
-#else
     if (.not.compute_grad_moments) then
-#endif
       if (present(i1)) then
         nearby=dual_nearby_i1(n,real(z1,real64),aimag(z1),real(z2,real64),aimag(z2),i12,i1)
       else
@@ -113,9 +109,6 @@ contains
         call far_projected_moments(distance_root,projected_root,value,gradient32,gradient14,compute_grad_moments)
 #if defined(SSQMOMENTS16_APPLE_NEON) || defined(SSQMOMENTS16_LINUX_X86)
       else if (.not.compute_grad_moments .and. n>=2 .and. n<=24 &
-#ifdef SSQMOMENTS16_LINUX_X86
-          .and. ssqmoments16_avx2_available() /= 0 &
-#endif
           .and. max(distance_sq,projected_sq)<=1.21_real128 &
           .and. min(aimag(distance_root),aimag(projected_root))>=0.001_real128) then
         call single_root_moments_r128(distance_root,2_int64,seed1,unused3,unused5,.false.,.false.,bounds)

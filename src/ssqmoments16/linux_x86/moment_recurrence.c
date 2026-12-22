@@ -1,7 +1,6 @@
 #pragma GCC push_options
 #pragma GCC target("avx2,fma")
 #include "dd_avx2.h"
-#include <stdlib.h>
 
 /* Entry points for seeds prepared in binary128 by the Fortran fallback.
  * Seeds use the Fortran initial(2,3) layout as high and low binary64 parts:
@@ -30,10 +29,3 @@ void ssqmoments16_i1_recurrence(int64_t n, double a, double b,
 }
 
 #pragma GCC pop_options
-
-int ssqmoments16_avx2_available(void)
-{
-    const char *backend = getenv("LP16_LAPLACE_BACKEND");
-    return backend && strcmp(backend, "avx2") == 0 &&
-           __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-}

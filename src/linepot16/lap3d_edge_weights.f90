@@ -41,26 +41,28 @@ contains
   ! On a nonreal SSQ edge w1 integrates the nodal terms of all three powers.
   ! Pack only the corrections: T for the differentiated field, D for the base
   ! field, U for its linear part. J contributes to gradomega in physical axes.
+  ! t holds the nodes of one edge, GL16 or GL24.
   subroutine linepot16_lap3ddlpn_edge_weights_r64(m,tx,edge,deriv,rot,alpha,t,lambda,swap,root,correction, &
                                                  w1,w3,w5,gradomega,ssq_id,ssq_weights,ssq_linear,info)
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     integer(int64), intent(in) :: m
-    real(r64), intent(in) :: tx(3,m), rot(3,3), alpha, t(gl), lambda(gl)
+    real(r64), intent(in) :: tx(3,m), rot(3,3), alpha, t(:), lambda(size(t))
     real(r64), contiguous, intent(in) :: edge(:,:,:), deriv(:,:,:)
     logical, intent(in) :: swap(3,m)
     complex(r64), intent(in) :: root(3,m), correction(2,3,m)
-    real(r64), intent(in) :: w1(gl,3,m)
-    real(r64), intent(inout) :: w3(gl,3,m), w5(gl,3,m)
+    real(r64), intent(in) :: w1(size(t),3,m)
+    real(r64), intent(inout) :: w3(size(t),3,m), w5(size(t),3,m)
     real(r64), allocatable, intent(out) :: gradomega(:,:), ssq_weights(:,:,:,:), ssq_linear(:,:,:)
     integer(int64), allocatable, intent(out) :: ssq_id(:,:)
     integer, intent(out) :: info
     integer(int64) :: j, slot
-    integer :: e, k, c, u, v, anchor
-    real(r64) :: r(3,gl), d(3,gl), r2(gl), q(gl), h(gl), a(3), b(3), aa, bb, beta, scale
-    complex(r64) :: z, iz(gl), ell(gl), de(gl), rz(3), dz(3), rp(3), dp(3), hz, hp
+    integer :: n, e, k, c, u, v, anchor
+    real(r64) :: r(3,size(t)), d(3,size(t)), r2(size(t)), q(size(t)), h(size(t)), a(3), b(3), aa, bb, beta, scale
+    complex(r64) :: z, iz(size(t)), ell(size(t)), de(size(t)), rz(3), dz(3), rp(3), dp(3), hz, hp
     complex(r64) :: cross(3), dcross(3), bz(3), db(3), rd, c3, f5, eta, k5, p(3), s(3)
 
-    allocate(gradomega(3,m),ssq_id(3,m),ssq_weights(gl,3,0:3,count(swap,kind=int64)), &
+    n=size(t)
+    allocate(gradomega(3,m),ssq_id(3,m),ssq_weights(n,3,0:3,count(swap,kind=int64)), &
              ssq_linear(3,3,m),stat=info)
     if (info/=0) return
     gradomega=0
@@ -73,7 +75,7 @@ contains
           w3(:,e,j)=w1(:,e,j)
           w5(:,e,j)=w1(:,e,j)
         end if
-        do k=1,gl
+        do k=1,n
           r(:,k)=edge(:,k,e)-tx(:,j)
           d(:,k)=deriv(:,k,e)
           r2(k)=sum(r(:,k)**2)
@@ -100,7 +102,7 @@ contains
         dz=0
         rp=0
         dp=0
-        do k=1,gl
+        do k=1,n
           rz=rz+ell(k)*r(:,k)
           dz=dz+ell(k)*d(:,k)
           rp=rp+de(k)*(r(:,k)-r(:,anchor))

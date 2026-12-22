@@ -2,8 +2,6 @@
 #include <stdint.h>
 #include <string.h>
 
-int ssqmoments16_avx2_available(void);
-
 typedef struct {
     __m256d total;
     __m256d correction;
@@ -118,7 +116,6 @@ static void apply(int64_t n, const double *hi, const double *lo, double *moments
 int ssqmoments16_try_gl_avx2(int64_t n, const double *hi, const double *lo, double *moments)
 {
     if (n != 16 && n != 24) return 0;
-    if (!ssqmoments16_avx2_available()) return 0;
     if (!apply_symmetric(n, hi, lo, moments)) apply(n, hi, lo, moments);
     return 1;
 }

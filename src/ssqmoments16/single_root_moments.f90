@@ -26,11 +26,6 @@ module line_ssq_moments
   end interface
 
   interface
-#ifdef SSQMOMENTS16_LINUX_X86
-    integer(c_int) function ssqmoments16_avx2_available() bind(C)
-      import c_int
-    end function
-#endif
 #if defined(SSQMOMENTS16_APPLE_NEON) || defined(SSQMOMENTS16_LINUX_X86)
     integer(c_int) function single_nearby(n,a,b,i1,i3,i5,max_power,i7) bind(C,name="ssqmoments16_single_nearby")
       import c_int64_t, c_double, c_int
@@ -323,9 +318,6 @@ contains
     if(zi==0.and.abs(zr)<=1)return
 
 #if defined(SSQMOMENTS16_APPLE_NEON) || defined(SSQMOMENTS16_LINUX_X86)
-#ifdef SSQMOMENTS16_LINUX_X86
-    if (ssqmoments16_avx2_available() /= 0) then
-#endif
     if(single_nearby(n,zr,zi,i1,i3,i5,int(max_power,c_int),i7)/=0)then
       ier=0
       return
@@ -349,9 +341,6 @@ contains
       ier=0
       return
     end if
-#ifdef SSQMOMENTS16_LINUX_X86
-    end if
-#endif
 #endif
     if(max_power==7)then
       call rsqrt_pow_integrals_order_fallback_r64(z1,n,i1,i3,i5,ier,compute_i3,compute_i5,i7)
