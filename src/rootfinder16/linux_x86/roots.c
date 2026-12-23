@@ -1,5 +1,6 @@
 /* Each SIMD lane belongs to a target, never to a polynomial term. */
 #include <complex.h>
+#include <float.h>
 #include <immintrin.h>
 #include <math.h>
 #include <stdint.h>
@@ -79,99 +80,118 @@ void rootfinder16_seeds_avx2(int64_t m,const double *tx,int64_t n,int64_t edges,
     }
 }
 
-static inline zvec mul(zvec a,zvec b)
-{
-    return (zvec){a.x*b.x-a.y*b.y, a.x*b.y+a.y*b.x};
-}
+#pragma GCC target("avx2,fma")
 
-static inline zvec add(zvec a,zvec b)
-{
-    return (zvec){a.x+b.x,a.y+b.y};
-}
-
-/* Preserve the target-centered scalar Legendre recurrence and the order of
- * its three component sums. A Muller step only needs the function value. */
-static inline void series(int n,const double *coef,const vec origin[3],zvec t,
-                          int newton,zvec *f,zvec *df)
-{
-    zvec prev={fill(1),fill(0)}, cur=t, dprev={0}, dcur=prev, u[3],v[3];
-    for(int c=0;c<3;c++){
-        double h=coef[c*n+1];
-        u[c]=(zvec){origin[c]+h*t.x,h*t.y};
-        v[c]=(zvec){fill(h),fill(0)};
-    }
-    for(int l=1;l<n-1;l++){
-        double a=2*l+1,b=l,h=l+1;
-        zvec p=mul((zvec){a*t.x,a*t.y},cur);
-        p=(zvec){(p.x-b*prev.x)/h,(p.y-b*prev.y)/h};
-        if(newton){
-            zvec q=add(cur,mul(t,dcur));
-            zvec next={(a*q.x-b*dprev.x)/h,(a*q.y-b*dprev.y)/h};
-            dprev=dcur; dcur=next;
-        }
-        for(int c=0;c<3;c++){
-            double w=coef[c*n+l+1];
-            u[c]=add(u[c],(zvec){w*p.x,w*p.y});
-            if(newton)v[c]=add(v[c],(zvec){w*dcur.x,w*dcur.y});
-        }
-        prev=cur;
-        cur=p;
-    }
-    *f=add(add(mul(u[0],u[0]),mul(u[1],u[1])),mul(u[2],u[2]));
-    if(newton){
-        zvec s=add(add(mul(u[0],v[0]),mul(u[1],v[1])),mul(u[2],v[2]));
-        *df=(zvec){2.0*s.x,2.0*s.y};
-    }
-}
-
-/* Keep each root's own Newton history for Muller. Complex division,
- * square root and convergence use the scalar library's scaled arithmetic.
- * Only converged lanes are committed. The caller retries failures. */
+/* Refine four roots on one edge. The caller retries failed lanes with
+ * the scalar Newton/Muller solver, using their original seeds. */
 void rootfinder16_refine_avx2(int64_t n,const double *coef,int64_t count,
        const int64_t *pairs,const double *tx,int64_t edges,int64_t edge,
        const double complex *seed,double complex *root,int64_t *ok)
 {
-    for(int64_t start=0;start<count;start+=4){
-        int size=count-start<4?(int)(count-start):4,live=(1<<size)-1;
-        vec origin[3];
-        zvec t;
-        double complex last[4]={0},older[4]={0},flast[4]={0},folder[4]={0};
-        double target[3][4];
-        for(int j=0;j<4;j++){
-            int64_t k=pairs[start+(j<size?j:0)], pos=k*edges+edge;
-            ok[pos]=0;
-            t.x[j]=creal(seed[pos]); t.y[j]=cimag(seed[pos]);
-            for(int c=0;c<3;c++)target[c][j]=tx[3*k+c];
+    /* line_quad_l4_refine_r64 dispatches here for 2 to 24 coefficients. */
+    enum { max_coeff = 24, max_iter = 20 };
+    double monic[max_coeff][6], beta[max_coeff];
+    double gamma=1, prev=1;
+    /* Fold the leading Legendre coefficients into the three coordinates
+     * and their derivatives. One monic recurrence serves all six sums. */
+    for(int k=0;k<n;k++){
+        for(int c=0;c<3;c++){
+            double sum=0;
+            for(int j=k+1;j<n;j+=2) sum+=coef[c*n+j];
+            monic[k][c]=gamma*coef[c*n+k];
+            monic[k][c+3]=gamma*((2*k+1)*sum);
         }
-        for(int c=0;c<3;c++)origin[c]=coef[c*n]-_mm256_loadu_pd(target[c]);
-        for(int iter=0;live && iter<40;iter++){
-            zvec value,slope={0};
-            if(iter<20)series(n,coef,origin,t,1,&value,&slope);
-            else series(n,coef,origin,t,0,&value,&slope);
-            for(int j=0;j<size;j++)if(live&(1<<j)){
-                double complex x=CMPLX(t.x[j],t.y[j]),f=CMPLX(value.x[j],value.y[j]),step;
-                if(iter<20){
-                    step=-f/CMPLX(slope.x[j],slope.y[j]);
-                }else{
-                    double complex q=(x-last[j])/(last[j]-older[j]),r=q+1;
-                    double complex a=q*f-q*r*flast[j]+q*q*folder[j];
-                    double complex b=(2*q+1)*f-r*r*flast[j]+q*q*folder[j];
-                    double complex c=r*f,disc=csqrt(b*b-4*a*c);
-                    double complex plus=b+disc,minus=b-disc;
-                    step=-(x-last[j])*2*c/(cabs(plus)>cabs(minus)?plus:minus);
-                }
-                older[j]=last[j]; last[j]=x;
-                folder[j]=flast[j]; flast[j]=f;
-                x+=step;
-                if(!isfinite(creal(x)) || !isfinite(cimag(x))){
-                    live&=~(1<<j);
-                }else if(cabs(step)<1e-15){
-                    int64_t pos=pairs[start+j]*edges+edge;
-                    root[pos]=x; ok[pos]=1; live&=~(1<<j);
-                }else{
-                    t.x[j]=creal(x); t.y[j]=cimag(x);
-                }
+        double alpha=(2.0*k+1)/(k+1);
+        beta[k]=(-(double)k/(k+1))/(alpha*prev);
+        gamma*=alpha;
+        prev=alpha;
+    }
+
+    int64_t next=0, slot[4];
+    int live=0;
+    vec origin[3]={0}, remaining={0};
+    zvec t={0};
+    while(live || next<count){
+        /* Refill only finished lanes. Each slot keeps its own iteration budget. */
+        int vacant=15 & ~live;
+        while(vacant && next<count){
+            int lane=__builtin_ctz(vacant);
+            vacant&=vacant-1;
+            live|=1<<lane;
+            int64_t j=pairs[next++], pos=j*edges+edge;
+            if(next+8<count) __builtin_prefetch(tx+3*pairs[next+8]);
+            slot[lane]=pos;
+            t.x[lane]=creal(seed[pos]);
+            t.y[lane]=cimag(seed[pos]);
+            /* Center before summation for short edges in global coordinates. */
+            for(int c=0;c<3;c++) origin[c][lane]=monic[0][c]-tx[3*j+c];
+            remaining[lane]=max_iter;
+        }
+
+        /* Retain the monic terms in L1 so the six complex sums can use
+         * the YMM registers without also holding the recurrence state. */
+        zvec terms[max_coeff];
+        zvec p={fill(1),fill(0)}, q=t;
+        for(int k=2;k<n;k++){
+            vec b=fill(beta[k-1]);
+            zvec h;
+            h.x=_mm256_fmadd_pd(t.x,q.x,_mm256_fnmadd_pd(t.y,q.y,b*p.x));
+            h.y=_mm256_fmadd_pd(t.x,q.y,_mm256_fmadd_pd(t.y,q.x,b*p.y));
+            terms[k]=h;
+            p=q;
+            q=h;
+        }
+        zvec v[6];
+        for(int c=0;c<6;c++){
+            vec a=fill(monic[1][c]);
+            v[c].x=_mm256_fmadd_pd(t.x,a,c<3?origin[c]:fill(monic[0][c]));
+            v[c].y=t.y*a;
+        }
+        for(int k=2;k<n;k++){
+            zvec h=terms[k];
+            for(int c=0;c<6;c++){
+                vec a=fill(monic[k][c]);
+                v[c].x=_mm256_fmadd_pd(a,h.x,v[c].x);
+                v[c].y=_mm256_fmadd_pd(a,h.y,v[c].y);
             }
+        }
+
+        /* F = d.d, G = d.d', H = d'.d'. The step is -F/(2G). */
+        zvec f={0}, g={0}, h={0};
+        for(int c=0;c<3;c++){
+            zvec a=v[c], b=v[c+3];
+            f.x=_mm256_fnmadd_pd(a.y,a.y,_mm256_fmadd_pd(a.x,a.x,f.x));
+            f.y=_mm256_fmadd_pd(a.x,a.y,f.y);
+            g.x=_mm256_fnmadd_pd(a.y,b.y,_mm256_fmadd_pd(a.x,b.x,g.x));
+            g.y=_mm256_fmadd_pd(a.y,b.x,_mm256_fmadd_pd(a.x,b.y,g.y));
+            h.x=_mm256_fnmadd_pd(b.y,b.y,_mm256_fmadd_pd(b.x,b.x,h.x));
+            h.y=_mm256_fmadd_pd(b.x,b.y,h.y);
+        }
+        f.y+=f.y;
+        h.y+=h.y;
+        vec den=_mm256_fmadd_pd(g.y,g.y,g.x*g.x);
+        vec valid=_mm256_and_pd(less(fill(DBL_MIN),den),less(den,fill(DBL_MAX/4)));
+        vec scale=fill(-0.5)/pick(fill(1),den,valid);
+        vec dx=scale*_mm256_fmadd_pd(f.y,g.y,f.x*g.x);
+        vec dy=scale*_mm256_fnmadd_pd(f.x,g.y,f.y*g.x);
+        t.x+=dx;
+        t.y+=dy;
+
+        /* As on NEON, stop for a small step or if 2 |H| |dt|^2 < tol |G|.
+         * The squared test needs neither a complex division nor a norm. */
+        const double tol=1e-15;
+        vec dt2=_mm256_fmadd_pd(dy,dy,dx*dx);
+        vec hh=_mm256_fmadd_pd(h.y,h.y,h.x*h.x);
+        vec stop=_mm256_or_pd(less(dt2,fill(tol*tol)),less((4*hh)*(dt2*dt2),den*(tol*tol)));
+        remaining-=fill(1);
+        int success=_mm256_movemask_pd(_mm256_and_pd(valid,stop));
+        int pending=_mm256_movemask_pd(_mm256_and_pd(valid,less(fill(0),remaining)));
+        int finished=live & (success | ~pending);
+        live&=~finished;
+        for(int bits=finished;bits;bits&=bits-1){
+            int lane=__builtin_ctz(bits);
+            ok[slot[lane]]=(success>>lane)&1;
+            if(success&(1<<lane)) root[slot[lane]]=CMPLX(t.x[lane],t.y[lane]);
         }
     }
 }

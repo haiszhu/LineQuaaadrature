@@ -72,12 +72,24 @@ module linepot16_line_weights_mod
     integer(c_int) function use_ssq_avx2() bind(C,name='linepot16_use_ssq_avx2')
       import c_int
     end function
-    subroutine polish_avx2(n,tx,sx,tgl,lambda,z) bind(C,name='linepot16_polish_avx2')
+    subroutine polish_avx2(n,tx,sx,ids,tgl,lambda,z) bind(C,name='linepot16_polish_avx2')
       import c_int64_t,c_double,c_double_complex
       integer(c_int64_t),value :: n
+      integer(c_int64_t),intent(in) :: ids(2,4)
       real(c_double),intent(in) :: tx(*),sx(*),tgl(*),lambda(*)
-      complex(c_double_complex),intent(inout) :: z
+      complex(c_double_complex),intent(inout) :: z(4)
     end subroutine
+#ifdef SSQMOMENTS16_LINUX_X86
+    integer(c_int) function single_four(n,z,t,hi,lo,depth,w1,w3,c) bind(C,name='ssqmoments16_single_four')
+      import c_int,c_int64_t,c_double,c_double_complex
+      integer(c_int64_t),value :: n
+      integer(c_int),value :: depth
+      complex(c_double_complex),intent(in) :: z(4)
+      real(c_double),intent(in) :: t(n),hi(n,n),lo(n,n)
+      real(c_double),intent(out) :: w1(n,4),w3(n,4)
+      complex(c_double_complex),intent(out) :: c(3,4)
+    end function
+#endif
     subroutine ssq_scale_avx2(n,tx,sx,w1,w3,w5,e1,e3,e5,w7,e7) bind(C,name='linepot16_ssq_scale_avx2')
       import c_int64_t,c_double
       integer(c_int64_t),value :: n
@@ -86,11 +98,12 @@ module linepot16_line_weights_mod
       real(c_double),intent(in),optional :: w7(*)
       real(c_double),intent(out),optional :: e7(*)
     end subroutine
-    integer(c_int) function try_uniform_avx2(n,nref,p_stride,batch,stride,sx,wparam,p,sx0,tx,ids,power, &
+    integer(c_int) function try_uniform_avx2(n,nref,batch,stride,sx,wparam,packed_p,sx0,tx,ids,power, &
          w1,w3,w5,e1,e3,e5,w7,e7) bind(C,name='linepot16_try_uniform_avx2')
       import c_int,c_int64_t,c_double
-      integer(c_int64_t), value :: n,nref,p_stride,batch,stride,power
-      real(c_double), intent(in) :: sx(*),wparam(*),p(*),sx0(*),tx(*)
+      integer(c_int64_t), value :: n,nref,batch,stride,power
+      real(c_double), intent(in) :: sx(*),wparam(*),sx0(*),tx(*)
+      real(c_double), intent(in), optional :: packed_p(*)
       integer(c_int64_t), intent(in) :: ids(*)
       real(c_double), intent(inout) :: w1(*),w3(*),w5(*),e1(*),e3(*),e5(*)
       real(c_double), intent(inout), optional :: w7(*),e7(*)
@@ -119,10 +132,14 @@ contains
     integer(int64) :: offset(0:4), targets(m)
     integer(int64) :: e, i, j, lo, hi, batch, k, row
     integer :: level, power
-#ifdef LINEPOT16_APPLE_SME
+#if defined(LINEPOT16_APPLE_SME) || defined(LINEPOT16_LINUX_X86)
     logical :: fused, identity
+#endif
+#ifdef LINEPOT16_APPLE_SME
     integer(int64) :: npowers
     real(real64), allocatable :: packed_p(:,:), work(:)
+#elif defined(LINEPOT16_LINUX_X86)
+    real(real64), allocatable :: packed_p(:,:)
 #endif
 
     if (m == 0 .or. sbdnp == 0 .or. nquad == 0) return
@@ -156,7 +173,7 @@ contains
     do level = 1, 4
       lo = offset(level-1)+1
       hi = offset(level)
-#ifdef LINEPOT16_APPLE_SME
+#if defined(LINEPOT16_APPLE_SME) || defined(LINEPOT16_LINUX_X86)
       fused = (nquad == 16 .or. nquad == 24) .and. nq(level) > 0 .and. mod(nq(level),8_int64) == 0
       identity = .false.
       if (fused .and. level == 1 .and. nq(level) == nquad) then
@@ -205,12 +222,12 @@ contains
         end if
 #endif
 #ifdef LINEPOT16_LINUX_X86
-        if (power == 7) then
-          if(try_uniform_avx2(nquad,nq(level),sum(nq),batch,nquad*sbdnp,sxbd(1,lo,e),wparam(lo),p(lo,1), &
+        if (fused .and. power == 7) then
+          if(try_uniform_avx2(nquad,nq(level),batch,nquad*sbdnp,sxbd(1,lo,e),wparam(lo),packed_p, &
                sxbd0(1,1,e),tx,targets,int(power,int64),w1(1,e,1),w3(1,e,1),w5(1,e,1), &
                weff1(1,e,1),weff3(1,e,1),weff5(1,e,1),w7(1,e,1),weff7(1,e,1))/=0)cycle
-        else
-          if(try_uniform_avx2(nquad,nq(level),sum(nq),batch,nquad*sbdnp,sxbd(1,lo,e),wparam(lo),p(lo,1), &
+        else if (fused) then
+          if(try_uniform_avx2(nquad,nq(level),batch,nquad*sbdnp,sxbd(1,lo,e),wparam(lo),packed_p, &
                sxbd0(1,1,e),tx,targets,int(power,int64),w1(1,e,1),w3(1,e,1),w5(1,e,1), &
                weff1(1,e,1),weff3(1,e,1),weff5(1,e,1))/=0)cycle
         end if
@@ -258,7 +275,7 @@ contains
         end do
         deallocate(effective)
       end do
-#ifdef LINEPOT16_APPLE_SME
+#if defined(LINEPOT16_APPLE_SME) || defined(LINEPOT16_LINUX_X86)
       if (fused .and. .not.identity) deallocate(packed_p)
 #endif
     end do
@@ -328,6 +345,10 @@ contains
     logical :: refine(sbdnp,m)
 #ifdef LINEPOT16_LINUX_X86
     logical :: vector
+    integer(int64) :: count_ssq, first, lane, live, ids(2,4), edge, target
+    integer(c_int) :: mask, depth
+    complex(real64) :: roots(4), corrections(3,4)
+    real(real64) :: batch1(nquad,4), batch3(nquad,4), d(3), r2, r
     vector=use_ssq_avx2()/=0.and.(nquad==16.or.nquad==24)
 #endif
 
@@ -383,6 +404,8 @@ contains
 #endif
     count_ssq = 0
     if (paired) allocate(ssq(2,m*sbdnp))
+#elif defined(LINEPOT16_LINUX_X86)
+    count_ssq = 0
 #endif
     do i = 1, m
       do e = 1, sbdnp
@@ -411,6 +434,11 @@ contains
           ssq(:,count_ssq) = [e,i]
           cycle
         end if
+#elif defined(LINEPOT16_LINUX_X86)
+        if (vector) then
+          count_ssq = count_ssq+1
+          cycle
+        end if
 #endif
         ! The weights amplify a root error by 1/Im(troot), and the root above
         ! carries rounding of the coordinates' magnitude. Newton on the
@@ -419,11 +447,6 @@ contains
         ! quadratically, so a step below 1e-8 Im(z) leaves nothing above that
         ! rounding. From the batch root one step does; five allow a start
         ! 30% off.
-#ifdef LINEPOT16_LINUX_X86
-        if(vector)then
-          call polish_avx2(nquad,tx(:,i),sxbd0(:,:,e),tgl,lambda,z)
-        else
-#endif
           do j = 1, nquad
             relative(j,:) = sxbd0(:,j,e)-tx(:,i)
           end do
@@ -443,9 +466,6 @@ contains
             z = z-step
             if (abs(step) <= 1e-8_real64*abs(aimag(z))) exit
           end do
-#ifdef LINEPOT16_LINUX_X86
-        end if
-#endif
         if (tol > 0) then
           if (abs(real(z,real64)) > 1 .and. abs(aimag(z)) < tol) z = real(z,real64)
         end if
@@ -520,6 +540,72 @@ contains
           call store_weights(ssq(1,first+lane-1),ssq(2,first+lane-1),z)
         end do
       end if
+    end do
+#elif defined(LINEPOT16_LINUX_X86)
+    ! Scan the existing level flags in target and edge order. Only four
+    ! indices need storage. Repeat the last valid pair for a short tail.
+    edge = 0
+    target = 1
+    depth = merge((power-1)/2,0,present(correction))
+    do first = 1, count_ssq, 4
+      live = min(4_int64,count_ssq-first+1)
+      do lane = 1, 4
+        if (lane <= live) then
+          do
+            edge = edge+1
+            if (edge > sbdnp) then
+              edge = 1
+              target = target+1
+            end if
+            if (rfc(edge,target) == 4) exit
+          end do
+        end if
+        ids(:,lane) = [edge,target]
+        roots(lane) = troot(edge,target)
+      end do
+      call polish_avx2(nquad,tx,sxbd0,ids,tgl,lambda,roots)
+      if (tol > 0) then
+        where (abs(real(roots,real64)) > 1 .and. abs(aimag(roots)) < tol) roots = real(roots,real64)
+      end if
+      mask = 0
+#ifdef SSQMOMENTS16_LINUX_X86
+      if (present(correction) .or. power == 3) &
+        mask = single_four(nquad,roots,tgl,transform_hi,transform_lo,depth,batch1,batch3,corrections)
+#endif
+      do lane = 1, live
+        e = ids(1,lane)
+        i = ids(2,lane)
+        z = roots(lane)
+        troot(e,i) = z
+        if (power == 0) cycle
+        if (.not.btest(mask,int(lane-1))) then
+          ! Exterior roots and exceptional seeds keep their own precision and real-limit rule.
+          if (present(correction)) direct_power = merge(1,power,aimag(z) /= 0 .or. (tol > 0 .and. abs(real(z,real64)) > 1))
+          call rsqrt_pow_integrals_r64(z,nquad,moments(:,1),moments(:,2),i5,status,max_power=direct_power,i7=i7)
+          if (status /= 0) error stop 'linepot16_build_ssq_weights_r64: single moments failed'
+          call store_weights(e,i,z)
+          cycle
+        end if
+        w1(:,e,i) = batch1(:,lane)
+        if (present(correction)) then
+          correction(:,e,i) = corrections(:depth,lane)
+          w3(:,e,i) = nan
+          weff3(:,e,i) = nan
+        else
+          w3(:,e,i) = batch3(:,lane)
+        end if
+        w5(:,e,i) = nan
+        weff5(:,e,i) = nan
+        if (present(w7)) w7(:,e,i) = nan
+        if (present(weff7)) weff7(:,e,i) = nan
+        do j = 1, nquad
+          d = sxbd0(:,j,e)-tx(:,i)
+          r2 = sum(d*d)
+          r = sqrt(r2)
+          weff1(j,e,i) = batch1(j,lane)/r
+          if (.not.present(correction)) weff3(j,e,i) = batch3(j,lane)/(r*r2)
+        end do
+      end do
     end do
 #endif
   contains

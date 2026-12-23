@@ -1,6 +1,6 @@
 module linepot16_lap3d_edge_weights_mod
   use, intrinsic :: iso_fortran_env, only: int64, r64 => real64
-#ifdef LINEPOT16_EDGE_NEON
+#if defined(LINEPOT16_EDGE_NEON) || defined(LINEPOT16_LINUX_X86)
   use, intrinsic :: iso_c_binding, only: c_int, c_double, c_double_complex
 #endif
   implicit none
@@ -10,7 +10,7 @@ module linepot16_lap3d_edge_weights_mod
   integer(int64), parameter :: gl=16
   integer, parameter :: hrow(6)=[1,1,1,2,2,3], hcol(6)=[1,2,3,2,3,3]
 
-#ifdef LINEPOT16_EDGE_NEON
+#if defined(LINEPOT16_EDGE_NEON) || defined(LINEPOT16_LINUX_X86)
   interface
     ! One oriented GL16 edge in the local patch frame.
     subroutine linepot16_dlpnn_nodal_r64(r,d,r2,swap,w1,w3,w5,w7,la,mu,gradomega,hessomega) &
@@ -363,7 +363,7 @@ contains
     integer, intent(out) :: info
     real(r64), parameter :: eye(3,3)=reshape([1,0,0,0,1,0,0,0,1],[3,3])
     real(r64) :: r(3,gl),r2(gl),h(gl),beta,aa,bb,x(3),v(3)
-#ifdef LINEPOT16_EDGE_NEON
+#if defined(LINEPOT16_EDGE_NEON) || defined(LINEPOT16_LINUX_X86)
     complex(r64) :: coeff(3,6,3)
 #else
     real(r64) :: inv,c1,c3,c5,c7,rd,cross(3),b(3),bi(3,3),bij(3)
@@ -379,7 +379,7 @@ contains
     r=alpha*matmul(rot,edge-spread(tx,2,int(gl)))
     r2=sum(r*r,dim=1)
     if (.not.all(r2>0.and.ieee_is_finite(r2))) return
-#ifdef LINEPOT16_EDGE_NEON
+#if defined(LINEPOT16_EDGE_NEON) || defined(LINEPOT16_LINUX_X86)
     call linepot16_dlpnn_nodal_r64(r,d,r2,merge(1_c_int,0_c_int,swap),w1,w3,w5,w7,la,mu,gradomega,hessomega)
 #else
     do k=1,gl
@@ -436,7 +436,7 @@ contains
     ell=lambda/(z-t)
     anchor=maxloc(abs(ell),dim=1)
     ell=ell/sum(ell)
-#ifdef LINEPOT16_EDGE_NEON
+#if defined(LINEPOT16_EDGE_NEON) || defined(LINEPOT16_LINUX_X86)
     call linepot16_dlpnn_derivatives_r64(dgl,ell,de,d2e)
 #else
     de=matmul(ell,dgl)
@@ -532,7 +532,7 @@ contains
       a0=k3*bijz+k5(0)*m5+k5(1)*dm5+k7(0)*m7+k7(1)*dm7+k7(2)*d2m7
       a1=k5(1)*m5+k7(1)*m7+k7(2)*dm7
       a2=k7(2)*m7
-#ifdef LINEPOT16_EDGE_NEON
+#if defined(LINEPOT16_EDGE_NEON) || defined(LINEPOT16_LINUX_X86)
       coeff(:,l,1)=a0
       coeff(:,l,2)=a1
       coeff(:,l,3)=a2
@@ -542,7 +542,7 @@ contains
       end do
 #endif
     end do
-#ifdef LINEPOT16_EDGE_NEON
+#if defined(LINEPOT16_EDGE_NEON) || defined(LINEPOT16_LINUX_X86)
     call linepot16_dlpnn_hessian_r64(coeff,ell,de,d2e,mu)
 #endif
   contains

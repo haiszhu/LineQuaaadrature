@@ -15,54 +15,88 @@ int linepot16_use_ssq_avx2(void)
 #pragma GCC target("avx2")
 typedef __m256d vec;
 
-/* Barycentric polishing for one SSQ edge. Three lanes form the target-
- * relative vector numerator and the fourth sums the denominator. Preserve
- * the GL order in both reductions, including the derivative correction. */
-void linepot16_polish_avx2(int64_t n,const double *tx,const double *sx,
-                           const double *gl,const double *lambda,double complex *root)
+typedef struct { vec re, im; } complex4;
+typedef struct { vec swap, ratio, scale; } divisor;
+
+/* Scale by the larger component independently in each complex division.
+ * The three coordinates and their derivatives share the same divisor. */
+static inline divisor prepare_divisor(complex4 z)
 {
-    vec relative[24];
-    double qr[24],qi[24];
-    for(int k=0;k<n;k++)
-        relative[k]=_mm256_setr_pd(sx[3*k]-tx[0],sx[3*k+1]-tx[1],sx[3*k+2]-tx[2],1.0);
-    double complex z=*root;
-    for(int iter=0;iter<5;iter++){
-        vec real={0},imag={0};
-        for(int k=0;k<n;k+=4){
-            vec a=creal(z)-_mm256_loadu_pd(gl+k), b=_mm256_set1_pd(-cimag(z));
-            vec den=a*a+b*b, w=_mm256_loadu_pd(lambda+k);
-            a/=den; b/=den;
-            vec r=a*w, i=b*w;
-            for(int j=0;j<4;j++){
-                real+=relative[k+j]*r[j];
-                imag+=relative[k+j]*i[j];
-            }
-            _mm256_storeu_pd(qr+k,r*a-i*b);
-            _mm256_storeu_pd(qi+k,r*b+i*a);
-        }
-        double complex den=CMPLX(real[3],imag[3]), x[3];
-        vec xr={0},xi={0};
-        for(int j=0;j<3;j++){
-            x[j]=CMPLX(real[j],imag[j])/den;
-            xr[j]=creal(x[j]); xi[j]=cimag(x[j]);
-        }
-        vec dr={0},di={0};
-        for(int k=0;k<n;k++){
-            vec diff=xr-relative[k];
-            dr+=qr[k]*diff-qi[k]*xi;
-            di+=qr[k]*xi+qi[k]*diff;
-        }
-        double complex value=0,slope=0;
-        for(int j=0;j<3;j++){
-            double complex dx=CMPLX(dr[j],di[j])/den;
-            value+=x[j]*x[j];
-            slope+=x[j]*dx;
-        }
-        double complex step=value/(2*slope);
-        z-=step;
-        if(cabs(step)<=1e-8*fabs(cimag(z)))break;
+    vec sign = _mm256_set1_pd(-0.0);
+    vec swap = _mm256_cmp_pd(_mm256_andnot_pd(sign,z.im),_mm256_andnot_pd(sign,z.re),_CMP_GT_OQ);
+    vec lo = _mm256_blendv_pd(z.im,z.re,swap), hi = _mm256_blendv_pd(z.re,z.im,swap);
+    vec ratio = lo/hi;
+    return (divisor){swap,ratio,lo*ratio+hi};
+}
+
+static inline complex4 divide(complex4 z, divisor d)
+{
+    vec a = _mm256_blendv_pd(z.re,z.im,d.swap), b = _mm256_blendv_pd(z.im,z.re,d.swap);
+    vec im = b-a*d.ratio;
+    return (complex4){(a+b*d.ratio)/d.scale, _mm256_blendv_pd(im,-im,d.swap)/d.scale};
+}
+
+/* Each lane owns an (edge, target) pair, indexed from one by Fortran.
+ * Subtract the target before interpolation and reduce in GL node order. */
+void linepot16_polish_avx2(int64_t n, const double *tx, const double *sx, const int64_t ids[4][2],
+                           const double *gl, const double *lambda, double complex z[4])
+{
+    vec relative[24][3], zr, zi, target[3];
+    const double *s[4];
+    for (int j = 0; j < 4; ++j) {
+        s[j] = sx+3*n*(ids[j][0]-1);
+        for (int c = 0; c < 3; ++c) target[c][j] = tx[3*(ids[j][1]-1)+c];
+        zr[j] = creal(z[j]);
+        zi[j] = cimag(z[j]);
     }
-    *root=z;
+    for (int k = 0; k < n; ++k)
+        for (int c = 0; c < 3; ++c) {
+            int p = 3*k+c;
+            relative[k][c] = _mm256_setr_pd(s[0][p],s[1][p],s[2][p],s[3][p])-target[c];
+        }
+    int active = 15;
+    for (int it = 0; it < 5; ++it) {
+        complex4 x[3] = {0}, dx[3] = {0}, sum = {0}, q2[24];
+        for (int k = 0; k < n; ++k) {
+            vec delta = zr-gl[k], den = delta*delta+zi*zi;
+            vec ar = delta/den, ai = -zi/den;
+            vec qr = ar*lambda[k], qi = ai*lambda[k];
+            sum.re += qr;
+            sum.im += qi;
+            for (int c = 0; c < 3; ++c) {
+                x[c].re += qr*relative[k][c];
+                x[c].im += qi*relative[k][c];
+            }
+            q2[k] = (complex4){qr*ar-qi*ai, qr*ai+qi*ar};
+        }
+        divisor s0 = prepare_divisor(sum);
+        for (int c = 0; c < 3; ++c) x[c] = divide(x[c],s0);
+        for (int k = 0; k < n; ++k) {
+            for (int c = 0; c < 3; ++c) {
+                vec diff = x[c].re-relative[k][c];
+                dx[c].re += q2[k].re*diff-q2[k].im*x[c].im;
+                dx[c].im += q2[k].re*x[c].im+q2[k].im*diff;
+            }
+        }
+        complex4 value = {0}, slope = {0};
+        for (int c = 0; c < 3; ++c) {
+            complex4 p = x[c], d = divide(dx[c],s0);
+            value.re += p.re*p.re-p.im*p.im;
+            value.im += 2*(p.re*p.im);
+            slope.re += p.re*d.re-p.im*d.im;
+            slope.im += p.re*d.im+p.im*d.re;
+        }
+        complex4 step = divide(value,prepare_divisor((complex4){2*slope.re,2*slope.im}));
+        /* A nearly real exterior root may need more steps than its neighbors. */
+        for (int j = 0; j < 4; ++j) {
+            if (!(active & (1<<j))) continue;
+            zr[j] -= step.re[j];
+            zi[j] -= step.im[j];
+            if (hypot(step.re[j],step.im[j]) <= 1e-8*fabs(zi[j])) active &= ~(1<<j);
+        }
+        if (!active) break;
+    }
+    for (int j = 0; j < 4; ++j) z[j] = CMPLX(zr[j],zi[j]);
 }
 
 /* GL16/24 are complete groups of four nodes. Unrequested powers retain

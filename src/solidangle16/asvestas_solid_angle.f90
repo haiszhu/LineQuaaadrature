@@ -10,6 +10,9 @@ module solidangle16_mod
   use iso_fortran_env, only: real64, int64
   use line_ssq_moments, only: dual_rsqrt_pow_integrals_r64, rsqrt_pow_integrals_apply_gl_transform_r64, &
        rsqrt_pow_integrals_apply_gl_transform_one_r64, dual_rsqrt_pow_integrals_two_r64
+#ifdef SOLIDANGLE16_LINUX_X86
+  use line_ssq_moments, only: dual_rsqrt_pow_weights_four_r64
+#endif
 #ifdef SOLIDANGLE16_SIMD
   use, intrinsic :: iso_c_binding, only: c_int,c_int64_t,c_double,c_double_complex
 #endif
@@ -76,6 +79,10 @@ contains
     complex(real64) :: value, slope, step, prev, cur, next
     integer(int64) :: offset(0:4), e, j, k, direction, status, level, count, i, targets(lanes)
     integer(int64) :: pending
+#ifdef SOLIDANGLE16_LINUX_X86
+    real(real64) :: batch(nquad,4)
+    complex(real64) :: distance(4), projection(4)
+#endif
     integer :: iter
 #ifdef SOLIDANGLE16_SIMD
     logical :: vector
@@ -220,9 +227,32 @@ contains
             ! I12 needs the unrounded I1 recurrence, but only I12 needs
             ! transforming. The second column can serve the next rfc=4 target.
             w1 = ssq_w1(:,e,j)
+#ifdef SOLIDANGLE16_LINUX_X86
+            ! Keep one block of four I12 columns live, in the original target order.
+            if (pending == 0 .and. vector) then
+              count = 0
+              do i = j,m
+                if (rfc(e,i) /= 4) cycle
+                count = count+1
+                distance(count) = troot(e,i)
+                projection(count) = roots(i)
+                if (count == 4) exit
+              end do
+              if (count == 4) then
+                call dual_rsqrt_pow_weights_four_r64(distance,projection,nquad, &
+                     transform_hi,transform_lo,batch,status)
+                if (status /= 0) error stop 'solidangle16: dual-root moments'
+                pending = 4
+              end if
+            end if
+            if (pending > 0) then
+              weights(:,1) = batch(:,5-pending)
+              pending = pending-1
+#else
             if (j == pending) then
               weights(:,1) = weights(:,2)
               pending = 0
+#endif
             else
 #ifdef SOLIDANGLE16_APPLE_NEON
               if (vector) then

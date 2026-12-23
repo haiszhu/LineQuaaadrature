@@ -1,6 +1,7 @@
 #pragma GCC push_options
 #pragma GCC target("avx2,fma")
 #include "dd_avx2.h"
+#include <complex.h>
 
 /* I1,I3,I5,I7 advance in lockstep. Each higher power takes its forcing
  * term from the preceding lane two degrees back. Use the same error-free
@@ -155,23 +156,80 @@ int ssqmoments16_single_nearby(int64_t n, double a, double b, double *i1, double
     return 1;
 }
 
+/* One lane per target. The two endpoints use the same coefficient series. */
+typedef struct { wide re, im; } complex_wide;
+
+static inline wide renorm(vec hi, vec lo)
+{
+    vec sum = hi+lo;
+    return (wide){sum,lo-(sum-hi)};
+}
+
+static inline wide dot2(wide a, wide b, wide c, wide d)
+{
+    vec p = a.hi*b.hi, q = c.hi*d.hi, s = p+q, back = s-p;
+    vec err = (p-(s-back))+(q-back);
+    vec ep = _mm256_fmsub_pd(a.hi,b.hi,p), eq = _mm256_fmsub_pd(c.hi,d.hi,q);
+    vec cross = _mm256_fmadd_pd(a.hi,b.lo,a.lo*b.hi)+_mm256_fmadd_pd(c.hi,d.lo,c.lo*d.hi);
+    return renorm(s,err+((ep+eq)+cross));
+}
+
+static inline complex_wide mul_complex(complex_wide x, complex_wide y)
+{
+    wide neg = {-x.im.hi,-x.im.lo};
+    return (complex_wide){dot2(x.re,y.re,neg,y.im),dot2(x.re,y.im,x.im,y.re)};
+}
+
+static inline complex_wide primitive(complex_wide w, complex_wide x, int long_mask)
+{
+    vec xr = x.re.hi, xi = x.im.hi, tr = {0}, ti = {0};
+    /* Extend k=15..21 only for the lanes with eta > 0.04. */
+    if (long_mask) {
+        __m256i bits = _mm256_and_si256(_mm256_set1_epi64x(long_mask),_mm256_setr_epi64x(1,2,4,8));
+        __m256i mask = _mm256_cmpgt_epi64(bits,_mm256_setzero_si256());
+        tr = _mm256_set1_pd(1./43);
+        #pragma GCC unroll 6
+        for (int k = 20; k >= 15; --k) {
+            vec nr = _mm256_fnmadd_pd(xi,ti,xr*tr);
+            ti = _mm256_fmadd_pd(xi,tr,xr*ti);
+            tr = nr + 1.0/(2*k+1);
+        }
+        tr = _mm256_and_pd(tr,_mm256_castsi256_pd(mask));
+        ti = _mm256_and_pd(ti,_mm256_castsi256_pd(mask));
+    }
+    #pragma GCC unroll 7
+    for (int k = 14; k >= 8; --k) {
+        vec nr = _mm256_fnmadd_pd(xi,ti,xr*tr);
+        ti = _mm256_fmadd_pd(xi,tr,xr*ti);
+        tr = nr + 1.0/(2*k+1);
+    }
+    complex_wide sum = {{tr,{0}},{ti,{0}}};
+    for (int k = 7; k >= 0; --k) {
+        const double inv = 1.0/(2*k+1);
+        const vec c = _mm256_set1_pd(inv);
+        sum = mul_complex(x,sum);
+        vec h = sum.re.hi+c, back = h-sum.re.hi;
+        vec err = (sum.re.hi-(h-back))+(c-back);
+        sum.re = renorm(h,err+(sum.re.lo+fma(-(2*k+1),inv,1.0)*inv));
+    }
+    return mul_complex(w,sum);
+}
+
 /* I12 for nearby roots z=a+ib and w=p+iq. With c = w-a and delta = c^2+b^2,
  * J = 2 [v S(delta v^2)] from the right to the left endpoint, where
- * v = 1/(b + c u), u = s/(sqrt(s^2+b^2)+b), S(x) = sum x^k/(2k+1).
- * When i1 is not NULL it also receives the I1 moments, bit for bit those of
- * ssqmoments16_single_nearby with max_power=1. */
-int ssqmoments16_dual_nearby_i1(int64_t n, double a, double b, double p, double q, double *i12, double *i1)
+ * v = 1/(b + c u), u = s/(sqrt(s^2+b^2)+b), S(x) = sum x^k/(2k+1). */
+typedef struct { dd m0, m1, x0, x1; vdd bounds; } dual_seed;
+
+static int prepare_dual(int64_t n, double a, double b, double p, double q,
+                        dual_seed *out, vcdd *wx, vcdd *arg)
 {
     b = fabs(b); q = fabs(q);
-    /* A narrow subset of the existing series domain. Leave margin at dispatch
-     * boundaries so rounding cannot select an unstable forward recurrence.
-     * Near the symmetry axis, retain binary128 for tiny odd moments. Up to
-     * 0.1 past either end the binary128 fallback seeds the same recurrence;
-     * these seeds agree with it to 1 ulp. */
     if (!(n>=2 && n<=24 && fabs(a)>=1e-8 && fabs(a)<=1.1 && b>=0.002 && b<=0.25 && q>=0.001)) return 0;
     double dx = p-a, dy = q-b;
     double delta_re = dx*dx-dy*(q+b), delta_im = 2*dx*q;
-    if (!(delta_re*delta_re+delta_im*delta_im < 0.00009*b*b*b*b)) return 0;
+    /* eta = |(w-a)^2 + b^2| / b^2. Keep the low eight terms in double-double. */
+    const double delta2 = delta_re*delta_re + delta_im*delta_im, b4 = (b*b)*(b*b);
+    if (!(delta2 <= (0.15*0.15)*b4)) return 0;
     if (dx*dx+dy*dy < 1e-26) return 0;
 
     single_seed seed = seed_single(a, b);
@@ -193,34 +251,50 @@ int ssqmoments16_dual_nearby_i1(int64_t n, double a, double b, double p, double 
     vcdd delta = {vdd_splat(delta_real), vdd_splat(delta_imag)};
     vcdd x = vcdd_mul(delta, vcdd_mul(w, w));
 
-    /* |x| < 0.0095 at both endpoints. Terms k >= 8 lie below 7e-17 * |x|^8 / 17
-     * of the sum, so their binary64 Horner tail adds < 1e-33 error. */
-    v2 xr = x.re.hi, xi = x.im.hi;
-    v2 tr = v2_splat(1.0/29), ti = v2_splat(0);
-    for (int k = 13; k >= 8; --k) {
-        v2 nr = fused_sub(_mm_mul_pd(xr, tr), xi, ti);
-        v2 ni = fused_add(_mm_mul_pd(xr, ti), xi, tr);
-        tr = _mm_add_pd(nr, v2_splat(1.0/(2*k+1)));
-        ti = ni;
-    }
-    vcdd sum = {vdd_number(tr), vdd_number(ti)};
-    for (int k = 7; k >= 0; --k) {
-        double reciprocal = 1.0/(2*k+1);
-        dd coefficient = {reciprocal, fma(-(2*k+1), reciprocal, 1.0) * reciprocal};
-        vcdd product = vcdd_mul(x, sum);
-        sum.re = vdd_add(product.re, vdd_splat(coefficient));
-        sum.im = product.im;
-    }
-    vcdd primitive = vcdd_mul(w, sum);
-    dd j_re = dd_sub(vdd_lane0(primitive.re), vdd_lane1(primitive.re));
-    dd j_im = dd_sub(vdd_lane0(primitive.im), vdd_lane1(primitive.im));
-    j_re = (dd){2*j_re.hi, 2*j_re.lo};
-    j_im = (dd){2*j_im.hi, 2*j_im.lo};
-    dd first = dd_div(j_im, (dd){q, 0});
-    dd second = dd_mul_add((dd){p, 0}, first, j_re);
+    *out = (dual_seed){seed.first,seed.second,{0,0},{0,0},seed.bounds};
+    *wx = w;
+    *arg = x;
+    return delta2 <= (0.04*0.04)*b4 ? 15 : 22;
+}
 
-    vdd previous = {v2_pair(seed.first.hi, first.hi), v2_pair(seed.first.lo, first.lo)};
-    vdd current = {v2_pair(seed.second.hi, second.hi), v2_pair(seed.second.lo, second.lo)};
+/* Transpose endpoint pairs once. Rejected lanes stay zero. */
+static int seed_dual(int64_t n, int count, const double complex *z, const double complex *roots, dual_seed *s)
+{
+    complex_wide w[2] = {0}, x[2] = {0};
+    int mask = 0, long_mask = 0;
+    for (int j = 0; j < count; ++j) {
+        vcdd v, u;
+        int terms = prepare_dual(n,creal(z[j]),cimag(z[j]),creal(roots[j]),cimag(roots[j]),s+j,&v,&u);
+        if (!terms) continue;
+        mask |= 1<<j;
+        if (terms == 22) long_mask |= 1<<j;
+        for (int i = 0; i < 2; ++i) {
+            w[i].re.hi[j] = v.re.hi[i]; w[i].re.lo[j] = v.re.lo[i];
+            w[i].im.hi[j] = v.im.hi[i]; w[i].im.lo[j] = v.im.lo[i];
+            x[i].re.hi[j] = u.re.hi[i]; x[i].re.lo[j] = u.re.lo[i];
+            x[i].im.hi[j] = u.im.hi[i]; x[i].im.lo[j] = u.im.lo[i];
+        }
+    }
+    if (!mask) return 0;
+    complex_wide left = primitive(w[0],x[0],long_mask), right = primitive(w[1],x[1],long_mask);
+    for (int j = 0; j < count; ++j) {
+        if (!(mask & (1<<j))) continue;
+        dd re = dd_sub((dd){left.re.hi[j],left.re.lo[j]},(dd){right.re.hi[j],right.re.lo[j]});
+        dd im = dd_sub((dd){left.im.hi[j],left.im.lo[j]},(dd){right.im.hi[j],right.im.lo[j]});
+        s[j].x0 = dd_div((dd){2*im.hi,2*im.lo},(dd){fabs(cimag(roots[j])),0});
+        s[j].x1 = dd_mul_add((dd){creal(roots[j]),0},s[j].x0,(dd){2*re.hi,2*re.lo});
+    }
+    return mask;
+}
+
+int ssqmoments16_dual_nearby_i1(int64_t n, double a, double b, double p, double q, double *i12, double *i1)
+{
+    dual_seed seed;
+    double complex z = CMPLX(a,b), w = CMPLX(p,q);
+    if (!seed_dual(n,1,&z,&w,&seed)) return 0;
+    b = fabs(b); q = fabs(q);
+    vdd previous = {v2_pair(seed.m0.hi, seed.x0.hi), v2_pair(seed.m0.lo, seed.x0.lo)};
+    vdd current = {v2_pair(seed.m1.hi, seed.x1.hi), v2_pair(seed.m1.lo, seed.x1.lo)};
     double unused[24];
     pair_recurrence(n, a, b, p, q, previous, current, seed.bounds, i1 ? i1 : unused, i12);
     return 1;
@@ -229,6 +303,177 @@ int ssqmoments16_dual_nearby_i1(int64_t n, double a, double b, double p, double 
 int ssqmoments16_dual_nearby(int64_t n, double a, double b, double p, double q, double *i12)
 {
     return ssqmoments16_dual_nearby_i1(n, a, b, p, q, i12, 0);
+}
+
+/* Each SIMD lane advances one I1 and one I12. Keep I1[k-2] unrounded. */
+static inline wide scale(wide x, const double *c)
+{
+    vec h = _mm256_set1_pd(c[0]), l = _mm256_set1_pd(c[2]), p = x.hi*h;
+    return (wide){p, _mm256_fmsub_pd(x.hi,h,p) + _mm256_fmadd_pd(x.hi,l,x.lo*h)};
+}
+
+/* Match the low-part summation order of recurrence_step in dd_avx2.h. */
+static inline wide step(wide alpha, wide beta, wide forcing, wide prev, wide cur)
+{
+    wide rest = product_sum(beta,prev,forcing);
+    vec p = alpha.hi*cur.hi, hi = p+rest.hi, back = hi-p;
+    vec sum_error = (p-(hi-back))+(rest.hi-back);
+    vec prod_error = _mm256_fmsub_pd(alpha.hi,cur.hi,p);
+    vec cross = _mm256_fmadd_pd(alpha.hi,cur.lo,alpha.lo*cur.hi);
+    return (wide){hi,sum_error+((prod_error+cross)+rest.lo)};
+}
+
+extern int ssqmoments16_gl_four_avx2(int n, const double *hi, const double *lo,
+                                     const vec *moments, double *out);
+
+/* One single root per AVX2 lane. Depth zero requests direct I1/I3 weights.
+ * Otherwise form I1 and the signed K3/K5/K7 corrections. The returned bits
+ * select completed columns. The caller handles the remaining roots singly. */
+int ssqmoments16_single_four(int64_t n, const double complex z[4], const double *t,
+                             const double *hi, const double *lo, int depth,
+                             double *w1, double *w3, double complex correction[4][3])
+{
+    if ((n != 16 && n != 24) || depth < 0 || depth > 3) return 0;
+    int mask = 0;
+    /* Inactive lanes use a harmless nonzero width in the correction. */
+    vec b = _mm256_set1_pd(1);
+    wide center = {0}, radius = {0}, bounds[2] = {0};
+    wide m0 = {0}, m1 = {0}, x0 = {0}, x1 = {0};
+    for (int j = 0; j < 4; ++j) {
+        double a = creal(z[j]), width = fabs(cimag(z[j]));
+        if (!(fabs(a) >= 1e-8 && fabs(a) <= 1 && width >= 0.001 && width <= 0.5)) continue;
+        mask |= 1<<j;
+        b[j] = cimag(z[j]);
+        single_seed s = seed_single(a,width);
+        vdd h = vdd_number(v2_splat(a)), sq = vdd_prod(v2_splat(width),v2_splat(width));
+        dd norm = vdd_lane0(vdd_neg(vdd_mul_add(h,h,sq)));
+        center.hi[j] = a;
+        radius.hi[j] = norm.hi;
+        radius.lo[j] = norm.lo;
+        for (int k = 0; k < 2; ++k) {
+            bounds[k].hi[j] = s.bounds.hi[1-k];
+            bounds[k].lo[j] = s.bounds.lo[1-k];
+        }
+        m0.hi[j] = s.first.hi;  m0.lo[j] = s.first.lo;
+        m1.hi[j] = s.second.hi; m1.lo[j] = s.second.lo;
+        if (!depth) {
+            vdd offset = vdd_two_sum(v2_splat(1),v2_pair(a,-a));
+            vdd parts = vdd_div(offset,vdd_mul(sq,s.distance));
+            vdd inv = vdd_div(vdd_number(v2_splat(1)),s.distance);
+            dd f = dd_add(vdd_lane1(parts),vdd_lane0(parts));
+            dd g = dd_mul_add((dd){a,0},f,dd_sub(vdd_lane0(inv),vdd_lane1(inv)));
+            x0.hi[j] = f.hi; x0.lo[j] = f.lo;
+            x1.hi[j] = g.hi; x1.lo[j] = g.lo;
+        }
+    }
+    if (!mask) return 0;
+
+    vec i1[24], i3[24];
+    i1[0] = m0.hi; i1[1] = m1.hi;
+    i3[0] = x0.hi; i3[1] = x1.hi;
+    for (int k = 2; k < n; ++k) {
+        const double *c = recurrence_coefficients[k];
+        wide m = step(scale(center,c),scale(radius,c+4),scale(bounds[k%2],c+8),m0,m1);
+        if (!depth) {
+            /* I3 needs the unrounded I1 from two degrees back. */
+            wide x = step((wide){2*center.hi,center.lo},radius,m0,x0,x1);
+            i3[k] = x.hi+x.lo;
+            x0 = x1; x1 = x;
+        }
+        i1[k] = m.hi+m.lo;
+        m0 = m1; m1 = m;
+    }
+    if (!ssqmoments16_gl_four_avx2(n,hi,lo,i1,w1)) return 0;
+    if (!depth && !ssqmoments16_gl_four_avx2(n,hi,lo,i3,w3)) return 0;
+
+    /* Finish each contiguous column before accumulating the four remainders. */
+    for (int j = 0; j < 4; ++j) {
+        if (!(mask & (1<<j))) continue;
+        for (int k = 0; k < n; ++k) {
+            double dist = hypot(t[k]-center.hi[j],b[j]);
+            w1[n*j+k] *= dist;
+            if (!depth) w3[n*j+k] *= dist*dist*dist;
+        }
+    }
+    if (!depth) return mask;
+
+    /* Interior endpoint terms. Keep the sign of each imaginary part. */
+    const vec one = _mm256_set1_pd(1), left = -one-center.hi, right = one-center.hi;
+    vec re[3], im[3];
+    vec l, r;
+    for (int j = 0; j < 4; ++j) {
+        l[j] = 1/hypot(left[j],b[j]);
+        r[j] = 1/hypot(right[j],b[j]);
+    }
+    const vec l2 = l*l, r2 = r*r;
+    re[0] = l-r;
+    im[0] = (right*r-left*l)/b;
+    for (int k = 1; k < depth; ++k) {
+        l *= l2; r *= r2;
+        re[k] = (l-r)/(2*k+1);
+        im[k] = ((right*r-left*l)+(2*k)*im[k-1]/b)/b/(2*k+1);
+    }
+    for (int k = 0; k < n; ++k) {
+        vec d = _mm256_set1_pd(t[k])-center.hi;
+        vec weight = _mm256_setr_pd(w1[k],w1[n+k],w1[2*n+k],w1[3*n+k]);
+        vec inv = one/_mm256_sqrt_pd(d*d+b*b);
+        vec inv2 = inv*inv, x = d*inv, y = b*inv;
+        #pragma GCC unroll 3
+        for (int h = 0; h < depth; ++h) {
+            weight *= inv2;
+            re[h] -= x*weight;
+            im[h] -= y*weight;
+        }
+    }
+    for (int k = 0; k < depth; ++k)
+        for (int j = 0; j < 4; ++j) {
+            if (!isfinite(re[k][j]) || !isfinite(im[k][j])) mask &= ~(1<<j);
+            correction[j][k] = CMPLX(re[k][j],im[k][j]);
+        }
+    return mask;
+}
+
+/* Return the bit mask of completed weight columns. The caller handles
+ * unsupported roots individually, preserving the original precision rules. */
+int ssqmoments16_dual_nearby_four(int64_t n, const double complex *z, const double complex *w,
+                                   const double *hi, const double *lo, double *out)
+{
+    if (n != 16 && n != 24) return 0;
+    dual_seed seeds[4];
+    int mask = seed_dual(n,4,z,w,seeds);
+    if (!mask) return 0;
+    wide center = {0}, radius = {0}, alpha = {0}, beta = {0}, bounds[2] = {0};
+    wide m0 = {0}, m1 = {0}, x0 = {0}, x1 = {0};
+    for (int j = 0; j < 4; ++j) {
+        if (!(mask & (1<<j))) continue;
+        const double a = creal(z[j]), b = fabs(cimag(z[j])), p = creal(w[j]), q = fabs(cimag(w[j]));
+        dual_seed s = seeds[j];
+        v2 h = v2_pair(a,p), v = v2_pair(b,q);
+        vdd norm = vdd_neg(vdd_mul_add(vdd_number(h),vdd_number(h),vdd_prod(v,v)));
+        center.hi[j] = a; alpha.hi[j] = 2*p;
+        radius.hi[j] = norm.hi[0]; radius.lo[j] = norm.lo[0];
+        beta.hi[j] = norm.hi[1]; beta.lo[j] = norm.lo[1];
+        for (int i = 0; i < 2; ++i) {
+            bounds[i].hi[j] = s.bounds.hi[1-i];
+            bounds[i].lo[j] = s.bounds.lo[1-i];
+        }
+        m0.hi[j] = s.m0.hi; m0.lo[j] = s.m0.lo;
+        m1.hi[j] = s.m1.hi; m1.lo[j] = s.m1.lo;
+        x0.hi[j] = s.x0.hi; x0.lo[j] = s.x0.lo;
+        x1.hi[j] = s.x1.hi; x1.lo[j] = s.x1.lo;
+    }
+    vec moments[24];
+    moments[0] = x0.hi;
+    moments[1] = x1.hi;
+    for (int k = 2; k < n; ++k) {
+        const double *c = recurrence_coefficients[k];
+        wide x = step(alpha,beta,m0,x0,x1);
+        wide m = step(scale(center,c),scale(radius,c+4),scale(bounds[k%2],c+8),m0,m1);
+        moments[k] = x.hi+x.lo;
+        m0 = m1; m1 = m;
+        x0 = x1; x1 = x;
+    }
+    return ssqmoments16_gl_four_avx2(n,hi,lo,moments,out) ? mask : 0;
 }
 
 #pragma GCC pop_options

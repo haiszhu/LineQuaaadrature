@@ -1,5 +1,5 @@
 ! From RRQ external/LineQuaaadrature/src/adaptive_mod.f90 at 1792137.
-! See LICENSE and docs/specs/rootfinder16-v1.md.
+! See LICENSE.
 module rootfinder16_mod
   use iso_fortran_env, only: r64 => real64, int64
   use ieee_arithmetic, only: ieee_value, ieee_quiet_nan
@@ -318,8 +318,8 @@ contains
     !   |x0 - x_i| <= (S sqrt(b^2+g^2) + 2 K g) / (1 - 2 K/s)
     ! where S and s bound every chord speed |x_i - x_j|/|t_i - t_j| from
     ! above and below, K bounds every second divided difference of the nodes,
-    ! and g is the largest parameter distance from a point of [-c,c] to a node
-    ! (docs/specs/rootfinder16-v1.md). A target farther than that reach plus
+    ! and g is the largest parameter distance from a point of [-c,c] to a node.
+    ! A target farther than that reach plus
     ! the nodes' distance from the end-to-end segment cannot be marked.
     !
     ! bound = [segment start(3), segment w(3), 1/|w|^2, squared reach]. The
@@ -397,9 +397,9 @@ contains
     ! are written only for marked pairs, with the conventions of
     ! line_quad_root_refine_r64.
     !
-    ! On Linux x86-64 four lanes stream the centered Legendre recurrences
-    ! for Newton and Muller with independent stopping tests. Failed lanes
-    ! restart in the scalar solver. Only marked slots can be written.
+    ! On Linux x86-64 AVX2 refines four centered roots with Newton,
+    ! refilling lanes as they finish. Failed lanes restart from tinit
+    ! in the scalar Newton and Muller solver.
     ! On Apple ARM64 a NEON kernel runs Newton for four roots at a time and
     ! stops a root once its predicted next step is below 1e-15. Pairs that it
     ! cannot finish rerun with line_quad_root_refine_r64 from tinit.

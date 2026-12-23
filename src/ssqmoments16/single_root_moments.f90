@@ -13,6 +13,10 @@ module line_ssq_moments
   public :: rsqrt_pow_integrals_prepare_gl_transform_r64, rsqrt_pow_integrals_apply_gl_transform_r64
   public :: rsqrt_pow_integrals_apply_gl_transform_one_r64, dual_rsqrt_pow_integrals_two_r64
 
+#ifndef SSQMOMENTS16_APPLE_NEON
+  public :: dual_rsqrt_pow_weights_four_r64
+#endif
+
 #if defined(__GFORTRAN__) && !defined(SSQMOMENTS16_APPLE_NEON)
   ! Keep this entry visible to the dual-root submodule with GNU Fortran.
   public :: single_root_moments_r128
@@ -126,6 +130,16 @@ module line_ssq_moments
       real(real64), intent(out) :: i12(n,2)
       integer(int64), intent(out) :: ier
     end subroutine
+#ifndef SSQMOMENTS16_APPLE_NEON
+    ! I12 nodal weights with one independent target per column.
+    module subroutine dual_rsqrt_pow_weights_four_r64(z,w,n,hi,lo,weights,ier)
+      complex(real64), intent(in) :: z(4),w(4)
+      integer(int64), intent(in) :: n
+      real(real64), intent(in) :: hi(n,n),lo(n,n)
+      real(real64), intent(out) :: weights(n,4)
+      integer(int64), intent(out) :: ier
+    end subroutine
+#endif
     ! One column, with the same compensation and ordering as the paired transform.
     module subroutine rsqrt_pow_integrals_apply_gl_transform_one_r64(n,hi,lo,moments)
       integer(int64), intent(in) :: n
