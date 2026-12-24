@@ -397,7 +397,7 @@ contains
     inverse_minor = 2/(rho-1/rho)
     panels = real(nq/nquad,real64)
 #ifdef LINEPOT16_APPLE_SME
-    paired = .not.present(correction) .and. power == 3 .and. (nquad == 16 .or. nquad == 24)
+    paired = .not.present(correction) .and. (power == 1 .or. power == 3) .and. (nquad == 16 .or. nquad == 24)
 #ifdef SSQMOMENTS16_APPLE_NEON
     if (present(correction)) paired = nquad == 16 .or. nquad == 24
     depth = (power-1)/2
