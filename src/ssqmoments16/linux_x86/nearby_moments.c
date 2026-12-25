@@ -64,14 +64,14 @@ static void higher_moments(int n,double a,double b,wide prev,wide cur,vdd bounds
 
 /* Nearby-root I1/I3/I5/I7 and I12 seeds and recurrences in double-double.
  * Domains and formulas match the binary128 Fortran routines; each entry
- * returns 0 when the caller must use that fallback. */
+ * returns nonzero when the caller must use that fallback. */
 
-int ssqmoments16_single_nearby(int64_t n, double a, double b, double *i1, double *i3, double *i5, int max_power, double *i7)
+int ssqmoments16_single_nearby_r64(int64_t n, double a, double b, double *i1, double *i3, double *i5, int max_power, double *i7)
 {
-    if (max_power>7 || (max_power==7 && !i7)) return 0;
+    if (max_power>7 || (max_power==7 && !i7)) return 1;
     b = fabs(b);
     /* Near the symmetry axis, tiny odd moments need the binary128 seeds. */
-    if (!(n>=2 && n<=24 && fabs(a)>=1e-8 && fabs(a)<=1.1 && b>=0.001 && b<=0.5)) return 0;
+    if (!(n>=2 && n<=24 && fabs(a)>=1e-8 && fabs(a)<=1.1 && b>=0.001 && b<=0.5)) return 1;
     single_seed seed = seed_single(a, b);
     double unused[24];
     vdd previous, current;
@@ -80,7 +80,7 @@ int ssqmoments16_single_nearby(int64_t n, double a, double b, double *i1, double
         previous = (vdd){v2_pair(seed.first.hi, 0), v2_pair(seed.first.lo, 0)};
         current = (vdd){v2_pair(seed.second.hi, 0), v2_pair(seed.second.lo, 0)};
         pair_recurrence(n, a, b, a, b, previous, current, seed.bounds, i1, unused);
-        return 1;
+        return 0;
     }
     /* I3(0) = (1+a)/(b^2 u1) + (1-a)/(b^2 u2), I3(1) = 1/u1 - 1/u2 + a I3(0).
      * Beyond an end the two parts of I3(0) cancel. Their sum is exactly
@@ -105,7 +105,7 @@ int ssqmoments16_single_nearby(int64_t n, double a, double b, double *i1, double
     current = (vdd){v2_pair(seed.second.hi, i3_second.hi), v2_pair(seed.second.lo, i3_second.lo)};
     if (max_power < 5) {
         pair_recurrence(n, a, b, a, b, previous, current, seed.bounds, i1, i3);
-        return 1;
+        return 0;
     }
     /* I5(0) = sum over the ends of the I3(0) part times (1/u^2 + 2/b^2)/3,
      * I5(1) = (1/u1^3 - 1/u2^3)/3 + a I5(0). Beyond an end the parts cancel
@@ -153,7 +153,7 @@ int ssqmoments16_single_nearby(int64_t n, double a, double b, double *i1, double
     }
     higher_moments(n,a,b,start_row(previous,fifth[0],seventh[0]),start_row(current,fifth[1],seventh[1]),
                    seed.bounds,i1,i3,i5,max_power==7?i7:NULL);
-    return 1;
+    return 0;
 }
 
 /* One lane per target. The two endpoints use the same coefficient series. */
@@ -287,22 +287,17 @@ static int seed_dual(int64_t n, int count, const double complex *z, const double
     return mask;
 }
 
-int ssqmoments16_dual_nearby_i1(int64_t n, double a, double b, double p, double q, double *i12, double *i1)
+int ssqmoments16_dual_nearby_r64(int64_t n, double a, double b, double p, double q, double *i12, double *i1)
 {
     dual_seed seed;
     double complex z = CMPLX(a,b), w = CMPLX(p,q);
-    if (!seed_dual(n,1,&z,&w,&seed)) return 0;
+    if (!seed_dual(n,1,&z,&w,&seed)) return 1;
     b = fabs(b); q = fabs(q);
     vdd previous = {v2_pair(seed.m0.hi, seed.x0.hi), v2_pair(seed.m0.lo, seed.x0.lo)};
     vdd current = {v2_pair(seed.m1.hi, seed.x1.hi), v2_pair(seed.m1.lo, seed.x1.lo)};
     double unused[24];
     pair_recurrence(n, a, b, p, q, previous, current, seed.bounds, i1 ? i1 : unused, i12);
-    return 1;
-}
-
-int ssqmoments16_dual_nearby(int64_t n, double a, double b, double p, double q, double *i12)
-{
-    return ssqmoments16_dual_nearby_i1(n, a, b, p, q, i12, 0);
+    return 0;
 }
 
 /* Each SIMD lane advances one I1 and one I12. Keep I1[k-2] unrounded. */
@@ -329,9 +324,9 @@ extern int ssqmoments16_gl_four_avx2(int n, const double *hi, const double *lo,
 /* One single root per AVX2 lane. Depth zero requests direct I1/I3 weights.
  * Otherwise form I1 and the signed K3/K5/K7 corrections. The returned bits
  * select completed columns. The caller handles the remaining roots singly. */
-int ssqmoments16_single_four(int64_t n, const double complex z[4], const double *t,
-                             const double *hi, const double *lo, int depth,
-                             double *w1, double *w3, double complex correction[4][3])
+static int single_four(int64_t n, const double complex z[4], const double *t,
+                       const double *hi, const double *lo, int depth,
+                       double *w1, double *w3, double complex correction[4][3])
 {
     if ((n != 16 && n != 24) || depth < 0 || depth > 3) return 0;
     int mask = 0;
@@ -389,10 +384,12 @@ int ssqmoments16_single_four(int64_t n, const double complex z[4], const double 
     /* Finish each contiguous column before accumulating the four remainders. */
     for (int j = 0; j < 4; ++j) {
         if (!(mask & (1<<j))) continue;
-        for (int k = 0; k < n; ++k) {
-            double dist = hypot(t[k]-center.hi[j],b[j]);
-            w1[n*j+k] *= dist;
-            if (!depth) w3[n*j+k] *= dist*dist*dist;
+        double *p1 = w1+n*j, *p3 = w3+n*j;
+        for (int k = 0; k < n; k += 4) {
+            vec d = _mm256_loadu_pd(t+k)-_mm256_set1_pd(center.hi[j]);
+            vec square = d*d+_mm256_set1_pd(b[j]*b[j]), dist = _mm256_sqrt_pd(square);
+            _mm256_storeu_pd(p1+k,_mm256_loadu_pd(p1+k)*dist);
+            if (!depth) _mm256_storeu_pd(p3+k,_mm256_loadu_pd(p3+k)*(square*dist));
         }
     }
     if (!depth) return mask;
@@ -400,11 +397,7 @@ int ssqmoments16_single_four(int64_t n, const double complex z[4], const double 
     /* Interior endpoint terms. Keep the sign of each imaginary part. */
     const vec one = _mm256_set1_pd(1), left = -one-center.hi, right = one-center.hi;
     vec re[3], im[3];
-    vec l, r;
-    for (int j = 0; j < 4; ++j) {
-        l[j] = 1/hypot(left[j],b[j]);
-        r[j] = 1/hypot(right[j],b[j]);
-    }
+    vec l = one/_mm256_sqrt_pd(left*left+b*b), r = one/_mm256_sqrt_pd(right*right+b*b);
     const vec l2 = l*l, r2 = r*r;
     re[0] = l-r;
     im[0] = (right*r-left*l)/b;
@@ -435,8 +428,8 @@ int ssqmoments16_single_four(int64_t n, const double complex z[4], const double 
 
 /* Return the bit mask of completed weight columns. The caller handles
  * unsupported roots individually, preserving the original precision rules. */
-int ssqmoments16_dual_nearby_four(int64_t n, const double complex *z, const double complex *w,
-                                   const double *hi, const double *lo, double *out)
+static int dual_four(int64_t n, const double complex *z, const double complex *w,
+                     const double *hi, const double *lo, double *out)
 {
     if (n != 16 && n != 24) return 0;
     dual_seed seeds[4];
@@ -477,3 +470,31 @@ int ssqmoments16_dual_nearby_four(int64_t n, const double complex *z, const doub
 }
 
 #pragma GCC pop_options
+
+static int flags(int mask, int64_t count, int *done)
+{
+    int64_t left = count;
+    for (int64_t j = 0; j < count; ++j) {
+        done[j] = (mask>>j)&1;
+        left -= done[j];
+    }
+    return left != 0;
+}
+
+/* Four lanes. A short group repeats its last root in the lanes left over. */
+int ssqmoments16_single_weights_r64(int64_t n, int64_t count, const double complex *z, const double *t,
+                                    const double *hi, const double *lo, int max_power,
+                                    double *w1, double *w3, int *done, double complex *c)
+{
+    double complex roots[4];
+    if (count < 1 || (!c && max_power != 3)) return flags(0,count,done);
+    for (int64_t j = 0; j < 4; ++j) roots[j] = z[j < count ? j : count-1];
+    return flags(single_four(n,roots,t,hi,lo,c ? (max_power-1)/2 : 0,w1,w3,(double complex (*)[3])c),count,done);
+}
+
+/* Full groups only. The caller takes the last one to three targets singly. */
+int ssqmoments16_dual_weights_r64(int64_t n, int64_t count, const double complex *z, const double complex *w,
+                                  const double *hi, const double *lo, double *weights, int *done)
+{
+    return flags(count == 4 ? dual_four(n,z,w,hi,lo,weights) : 0,count,done);
+}

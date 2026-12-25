@@ -5,31 +5,6 @@ submodule (line_ssq_moments) gl_transform
   use, intrinsic :: ieee_arithmetic, only: ieee_fma
   implicit none
 
-#ifdef SSQMOMENTS16_LINUX_X86
-  interface
-    integer(c_int) function try_gl_avx2(n,hi,lo,moments) bind(C,name='ssqmoments16_try_gl_avx2')
-      import c_int, c_int64_t, c_double
-      integer(c_int64_t), value :: n
-      real(c_double), intent(in) :: hi(n,n),lo(n,n)
-      real(c_double), intent(inout) :: moments(n,2)
-    end function
-    integer(c_int) function try_gl_one_avx2(n,hi,lo,moments) bind(C,name='ssqmoments16_try_gl_one_avx2')
-      import c_int, c_int64_t, c_double
-      integer(c_int64_t), value :: n
-      real(c_double), intent(in) :: hi(n,n),lo(n,n)
-      real(c_double), intent(inout) :: moments(n)
-    end function
-    integer(c_int) function dual_four(n,z,w,hi,lo,weights) bind(C,name="ssqmoments16_dual_nearby_four")
-      use iso_c_binding, only: c_double_complex
-      import c_int64_t,c_double,c_int
-      integer(c_int64_t), value :: n
-      complex(c_double_complex), intent(in) :: z(4),w(4)
-      real(c_double), intent(in) :: hi(n,n),lo(n,n)
-      real(c_double), intent(out) :: weights(n,4)
-    end function
-  end interface
-#endif
-
 contains
 
   ! Prepare once for each shared node set. The two parts retain the accuracy
@@ -62,24 +37,12 @@ contains
   end procedure
 
   module procedure rsqrt_pow_integrals_apply_gl_transform_r64
-#ifdef SSQMOMENTS16_APPLE_NEON
-    if(n==16.or.n==24)then
-      call apply_gl_neon(n,hi,lo,moments)
-      return
-    end if
-#endif
-#ifdef SSQMOMENTS16_LINUX_X86
-    if(try_gl_avx2(n,hi,lo,moments)/=0)return
-#endif
+    if(apply_gl(n,hi,lo,moments)==0)return
     call rsqrt_pow_integrals_apply_gl_transform_portable_r64(n,hi,lo,moments)
   end procedure
 
   module procedure rsqrt_pow_integrals_apply_gl_transform_one_r64
-#ifdef SSQMOMENTS16_APPLE_NEON
-    if(try_gl_one_neon(n,hi,lo,moments)/=0)return
-#elif defined(SSQMOMENTS16_LINUX_X86)
-    if(try_gl_one_avx2(n,hi,lo,moments)/=0)return
-#endif
+    if(apply_gl_one(n,hi,lo,moments)==0)return
     ! Preserve the backend's summation order for every other rule.
     block
       real(real64) :: pair(n,2)
@@ -90,28 +53,24 @@ contains
     end block
   end procedure
 
-#ifndef SSQMOMENTS16_APPLE_NEON
-  module procedure dual_rsqrt_pow_weights_four_r64
-    integer :: j,mask
-#ifdef SSQMOMENTS16_LINUX_X86
-    mask=dual_four(n,z,w,hi,lo,weights)
-#else
-    mask=0
-#endif
+  module procedure dual_rsqrt_pow_weights_r64
+    integer(c_int) :: done(count)
+    integer(int64) :: j
+
     ier=0
-    if (mask==15) return
-    ! Retry rejected targets individually. The portable build handles all four here.
+    if (dual_weights(n,count,z,w,hi,lo,weights,done)==0) return
+    ! The kernel leaves a target outside its domain. Take it on its own, with
+    ! the domain tests and the fallback of the one-target routine.
     block
       real(real64) :: unused32(n),unused14(n)
-      do j=1,4
-        if (btest(mask,j-1)) cycle
+      do j=1,count
+        if (done(j)==1) cycle
         call dual_rsqrt_pow_integrals_r64(z(j),w(j),n,weights(:,j),unused32,unused14,ier,.false.)
         if (ier/=0) return
         call rsqrt_pow_integrals_apply_gl_transform_one_r64(n,hi,lo,weights(:,j))
       end do
     end block
   end procedure
-#endif
 
   ! Separate so that the vector path allocates no automatic arrays.
   subroutine rsqrt_pow_integrals_apply_gl_transform_portable_r64(n,hi,lo,moments)

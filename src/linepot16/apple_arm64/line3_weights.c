@@ -1,77 +1,12 @@
-#include <arm_acle.h>
-#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#include <sys/sysctl.h>
 #include <arm_neon.h>
-#include <arm_sme.h>
 
-// The normal C entry packs targets and owns output placement. Clang handles the SME ABI.
-// Streaming-mode vector arithmetic is slow next to NEON on Apple SME (FP64 multiply,
-// square root and divide run at a quarter to a half of NEON element throughput), so
-// NEON forms the inverse powers for a whole batch first. SME then only accumulates
-// them against w*P. Handing the powers over block by block is slower: SME would read
-// lines the core has just written and that still sit dirty in its L1.
-// Without SME (the Makefile's RRQ_ENABLE_SME=0, the default, or a CPU without FP64
-// SME2) dgemm accumulates the same NEON inverse powers.
-
-#ifndef RRQ_ENABLE_SME
-#define RRQ_ENABLE_SME 0
-#endif
+// NEON forms the inverse powers for a whole batch of targets, then dgemm accumulates them against w*P.
 
 extern void dgemm_(const char *, const char *, const int *, const int *, const int *, const double *,
     const double *, const int *, const double *, const int *, const double *, double *, const int *);
-
-extern void linepot16_accumulate16(size_t, size_t, const double *, const double *,
-    double *, double *, double *, size_t) __arm_streaming __arm_inout("za");
-extern void linepot16_accumulate24(size_t, size_t, const double *, const double *,
-    double *, double *, double *, size_t) __arm_streaming __arm_inout("za");
-
-__attribute__((target("cpu=apple-m4")))
-static size_t streaming_bytes(void) {
-    size_t n;
-    __asm__("rdsvl %0,#1" : "=r"(n));
-    return n;
-}
-
-int linepot16_sme_available(void) {
-    // Answered before the feature bits and the streaming vector length are read.
-    if (!RRQ_ENABLE_SME) return 0;
-    // The feature bits are process-wide. The vector length is checked on this thread.
-    static atomic_int supported;
-    int state=atomic_load_explicit(&supported,memory_order_relaxed);
-    if (!state) {
-        const char *names[]={"hw.optional.arm.FEAT_SME2","hw.optional.arm.FEAT_SME_F64F64"};
-        state=1;
-        for (size_t j=0;j<2;++j) {
-            int value=0;
-            size_t length=sizeof(value);
-            if (sysctlbyname(names[j],&value,&length,NULL,0) || !value) state=-1;
-        }
-        atomic_store_explicit(&supported,state,memory_order_relaxed);
-    }
-    return state>0 && streaming_bytes()==64;
-}
-
-// K holds, per block and source node, 1/R, 1/R^3 and (with three powers) 1/R^5
-// for eight targets. The outputs are contiguous: n values per target, then the
-// next power. Four powers go as two pairs: K holds 1/R, 1/R^3 for every block,
-// then 1/R^5, 1/R^7 for every block.
-__attribute__((target("cpu=apple-m4"))) __arm_new("za") __arm_locally_streaming
-static void accumulate(size_t n, size_t nq, size_t m, size_t powers, const double *k,
-                       const double *p, double *out) {
-    size_t passes = powers == 4 ? 2 : 1, each = powers == 4 ? 2 : powers;
-    for (size_t pass=0; pass<passes; ++pass, out+=2*n*m)
-        for (size_t begin=0; begin<m; begin+=8, k+=8*each*nq) {
-            size_t count = m-begin < 8 ? m-begin : 8;
-            double *o = out+begin*n;
-            if (n == 16)
-                linepot16_accumulate16(nq,count,k,p,o,o+n*m,o+2*n*m,each);
-            else
-                linepot16_accumulate24(nq,count,k,p,o,o+n*m,o+2*n*m,each);
-        }
-}
 
 // One block: eight targets (x[8], y[8], z[8]) against nq AoS line nodes.
 // Form the displacement before the norm for near-edge targets. With four
@@ -116,7 +51,7 @@ static inline float64x2_t radius2(const double *x,const double *y) {
 }
 
 // max_power = 1, 3, 5 or 7: the higher powers' w and e are left alone.
-void linepot16_line3_identity(int64_t n, int64_t m, int64_t stride, const double *sx,
+static void line3_identity(int64_t n, int64_t m, int64_t stride, const double *sx,
     const double *wt,const double *tx,const int64_t *ids,
     double *w1,double *w3,double *w5,double *e1,double *e3,double *e5,int64_t max_power,
     double *w7,double *e7) {
@@ -140,7 +75,7 @@ void linepot16_line3_identity(int64_t n, int64_t m, int64_t stride, const double
     }
 }
 
-void linepot16_sme_weights(int64_t n,int64_t nq,int64_t m,int64_t stride,const double *sx,
+static void refined_weights(int64_t n,int64_t nq,int64_t m,int64_t stride,const double *sx,
     const double *p,const double *sx0,const double *tx,const int64_t *ids,
     double *w1,double *w3,double *w5,double *e1,double *e3,double *e5,double *work,
     int64_t max_power,double *w7,double *e7) {
@@ -168,29 +103,21 @@ void linepot16_sme_weights(int64_t n,int64_t nq,int64_t m,int64_t stride,const d
         else if (kinds == 3) inverse_powers((size_t)nq,3,sx,packed+24*j,block,0);
         else inverse_powers((size_t)nq,4,sx,packed+24*j,block,higher+16*j*(size_t)nq);
     }
-    if (linepot16_sme_available()) {
-        // Entering and leaving streaming mode sets FPSR to 0x0800009f (every IEEE flag),
-        // and the ZA FMLAs raise none themselves, so the caller's FPSR is put back as is.
-        uint64_t fpsr=__arm_rsr64("fpsr");
-        accumulate((size_t)n,(size_t)nq,(size_t)m,kinds,powers,p,out);
-        __arm_wsr64("fpsr",fpsr);
-    } else {
-        // The same sums through dgemm, a block of eight targets at a time: w*P (n by nq)
-        // times the block's inverse powers, which hold the nodes along their rows and
-        // one column per power and target. Lanes past the last target repeat it.
-        const double one=1, zero=0;
-        const int rows=(int)n, nodes=(int)nq, columns=8*(int)first;
-        double sums[24*24];
-        const double *k=powers;
-        double *o=out;
-        for (size_t pass=0; pass<(kinds==4 ? 2u : 1u); ++pass, o+=2*(size_t)n*m)
-            for (size_t begin=0; begin<(size_t)m; begin+=8, k+=(size_t)columns*nq) {
-                size_t count = (size_t)m-begin < 8 ? (size_t)m-begin : 8;
-                dgemm_("N","T",&rows,&columns,&nodes,&one,p,&rows,k,&columns,&zero,sums,&rows);
-                for (size_t power=0; power<first; ++power)
-                    memcpy(o+power*(size_t)n*m+begin*n, sums+8*power*n, count*n*sizeof(double));
-            }
-    }
+    // The sums through dgemm, a block of eight targets at a time: w*P (n by nq)
+    // times the block's inverse powers, which hold the nodes along their rows and
+    // one column per power and target. Lanes past the last target repeat it.
+    const double one=1, zero=0;
+    const int rows=(int)n, nodes=(int)nq, columns=8*(int)first;
+    double sums[24*24];
+    const double *k=powers;
+    double *o=out;
+    for (size_t pass=0; pass<(kinds==4 ? 2u : 1u); ++pass, o+=2*(size_t)n*m)
+        for (size_t begin=0; begin<(size_t)m; begin+=8, k+=(size_t)columns*nq) {
+            size_t count = (size_t)m-begin < 8 ? (size_t)m-begin : 8;
+            dgemm_("N","T",&rows,&columns,&nodes,&one,p,&rows,k,&columns,&zero,sums,&rows);
+            for (size_t power=0; power<first; ++power)
+                memcpy(o+power*(size_t)n*m+begin*n, sums+8*power*n, count*n*sizeof(double));
+        }
     for (size_t j=0;j<(size_t)m;++j) {
         size_t id=ids[j]-1,dst=id*stride;
         const double *x=tx+3*id;
@@ -210,4 +137,14 @@ void linepot16_sme_weights(int64_t n,int64_t nq,int64_t m,int64_t stride,const d
             vst1q_f64(e7+dst+k,d);vst1q_f64(w7+dst+k,vmulq_f64(d,vmulq_f64(r5,r2)));
         }
     }
+}
+
+int linepot16_uniform_r64(int64_t n,int64_t nref,int64_t m,int64_t stride,const double *sx,
+    const double *wt,const double *p,const double *sx0,const double *tx,const int64_t *ids,int64_t max_power,
+    double *w1,double *w3,double *w5,double *e1,double *e3,double *e5,double *work,
+    double *w7,double *e7) {
+    if ((n!=16 && n!=24) || nref<1 || nref%8) return 1;
+    if (p) refined_weights(n,nref,m,stride,sx,p,sx0,tx,ids,w1,w3,w5,e1,e3,e5,work,max_power,w7,e7);
+    else line3_identity(n,m,stride,sx0,wt,tx,ids,w1,w3,w5,e1,e3,e5,max_power,w7,e7);
+    return 0;
 }

@@ -173,7 +173,7 @@ static inline Complex operator*(Complex a, Complex b)
 }
 
 // A power of two that takes the larger part of b to [1,2), as column_scale
-// does in quatapprox16's quaternion_lu.metal. Clamping the exponent keeps the
+// does in quatapprox16's fit_vr16.metal. Clamping the exponent keeps the
 // scale normal at the finite extremes.
 static inline float scale_of(Complex b)
 {

@@ -166,7 +166,7 @@ static inline dd dd_div(dd a, dd b)
 
 /* ---- Logarithm. ---- */
 
-#include "../apple_arm64/log_table.inc"
+#include "../portable/log_table.inc"
 
 /* Natural logarithm of a positive normal double-double. With x = 2^e m,
  * m in [sqrt(1/2), sqrt(2)) and c = i/256 nearest m,
@@ -245,7 +245,7 @@ static inline single_seed seed_single(double a, double b)
     return seed;
 }
 
-#include "../apple_arm64/recurrence_coefficients.inc"
+#include "../portable/recurrence_coefficients.inc"
 
 /* a*b with the rounding error and cross terms left in the low part, not
  * renormalized: hi + lo is the double-double product. */

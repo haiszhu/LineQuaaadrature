@@ -100,9 +100,9 @@ static int apply_symmetric(int64_t n, const double *hi, const double *lo, double
 /* For a single moment vector use four rows and their mirrors at once.
  * The low parts of the mirrored rows are independent. As in apply_symmetric,
  * leave the input untouched if the high parts fail the symmetry check. */
-int ssqmoments16_try_gl_one_neon(int64_t n, const double *hi, const double *lo, double *moments)
+int ssqmoments16_apply_gl_one_r64(int64_t n, const double *hi, const double *lo, double *moments)
 {
-    if (n != 16 && n != 24) return 0;
+    if (n != 16 && n != 24) return 1;
     double result[24];
     const uint64x2_t sign = vdupq_n_u64(0x8000000000000000ULL);
     uint64x2_t mismatch = vdupq_n_u64(0);
@@ -134,17 +134,18 @@ int ssqmoments16_try_gl_one_neon(int64_t n, const double *hi, const double *lo, 
                                                vnegq_f64(correction[1][i]),swap(mirror_low[i]))));
         }
     }
-    if (vmaxvq_u32(vreinterpretq_u32_u64(mismatch)) != 0) return 0;
+    if (vmaxvq_u32(vreinterpretq_u32_u64(mismatch)) != 0) return 1;
     memcpy(moments,result,n*sizeof(double));
-    return 1;
+    return 0;
 }
 
-/* Fortran column-major matrices. The caller restricts n to GL16 or GL24.
+/* Fortran column-major matrices.
  * Four independent vector accumulators hide the dependent sum latency and
  * reuse each matrix load for both moment columns. */
-void ssqmoments16_apply_gl_neon(int64_t n, const double *hi, const double *lo, double *moments)
+int ssqmoments16_apply_gl_r64(int64_t n, const double *hi, const double *lo, double *moments)
 {
-    if (n%4==0 && apply_symmetric(n,hi,lo,moments)) return;
+    if (n != 16 && n != 24) return 1;
+    if (apply_symmetric(n,hi,lo,moments)) return 0;
     double result[48];
     for (int row=0; row<n; row+=4) {
         float64x2_t first0=vdupq_n_f64(0), first1=first0, second0=first0, second1=first0;
@@ -164,4 +165,5 @@ void ssqmoments16_apply_gl_neon(int64_t n, const double *hi, const double *lo, d
         vst1q_f64(result+n+row+2,vaddq_f64(second1,correction11));
     }
     memcpy(moments,result,2*n*sizeof(double));
+    return 0;
 }

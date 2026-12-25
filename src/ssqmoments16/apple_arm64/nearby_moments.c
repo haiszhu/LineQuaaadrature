@@ -3,7 +3,7 @@
 
 /* Nearby-root I1/I3/I5/I7 and I12 seeds and recurrences in double-double.
  * Domains and formulas match the binary128 Fortran routines; each entry
- * returns 0 when the caller must use that fallback. */
+ * returns nonzero when the caller must use that fallback. */
 
 static inline int single_supported(double a, double b)
 {
@@ -39,12 +39,12 @@ static inline i3_seed seed_i3(double a, double b, vdd distance)
     return (i3_seed){i3_first, i3_second, inverse, parts, offset, width_sq};
 }
 
-int ssqmoments16_single_nearby(int64_t n, double a, double b, double *i1, double *i3, double *i5, int max_power,
-                               double *i7)
+int ssqmoments16_single_nearby_r64(int64_t n, double a, double b, double *i1, double *i3, double *i5, int max_power,
+                                   double *i7)
 {
     b = fabs(b);
     /* Near the symmetry axis, tiny odd moments need the binary128 seeds. */
-    if (n < 2 || n > 24 || !single_supported(a, b)) return 0;
+    if (n < 2 || n > 24 || !single_supported(a, b)) return 1;
     single_seed seed = seed_single(a, b);
     double unused[24];
     vdd previous, current;
@@ -53,7 +53,7 @@ int ssqmoments16_single_nearby(int64_t n, double a, double b, double *i1, double
         previous = (vdd){v2_pair(seed.first.hi, 0), v2_pair(seed.first.lo, 0)};
         current = (vdd){v2_pair(seed.second.hi, 0), v2_pair(seed.second.lo, 0)};
         pair_recurrence(n, a, b, a, b, previous, current, seed.bounds, i1, unused, 0, 0, 0);
-        return 1;
+        return 0;
     }
     i3_seed x = seed_i3(a, b, seed.distance);
     dd i3_first = x.first, i3_second = x.second;
@@ -61,7 +61,7 @@ int ssqmoments16_single_nearby(int64_t n, double a, double b, double *i1, double
     current = (vdd){v2_pair(seed.second.hi, i3_second.hi), v2_pair(seed.second.lo, i3_second.lo)};
     if (max_power < 5) {
         pair_recurrence(n, a, b, a, b, previous, current, seed.bounds, i1, i3, 0, 0, 0);
-        return 1;
+        return 0;
     }
     /* I5(0) = sum over the ends of the I3(0) part times (1/u^2 + 2/b^2)/3,
      * I5(1) = (1/u1^3 - 1/u2^3)/3 + a I5(0). Beyond an end the parts cancel
@@ -110,7 +110,7 @@ int ssqmoments16_single_nearby(int64_t n, double a, double b, double *i1, double
         higher[3] = dd_mul_add((dd){a, 0}, higher[2],
                                dd_div(dd_sub(vdd_lane0(fifth_power), vdd_lane1(fifth_power)), five));
     pair_recurrence(n, a, b, a, b, previous, current, seed.bounds, i1, i3, higher, i5, seventh ? i7 : 0);
-    return 1;
+    return 0;
 }
 
 typedef struct {
@@ -135,7 +135,7 @@ static inline __attribute__((always_inline)) vcdd dual_series_tail(v2 xr, v2 xi,
 /* I12 for nearby roots z=a+ib and w=p+iq. With c = w-a and delta = c^2+b^2,
  * J = 2 [v S(delta v^2)] from the right to the left endpoint, where
  * v = 1/(b + c u), u = s/(sqrt(s^2+b^2)+b), S(x) = sum x^k/(2k+1).
- * The I1 seeds are exactly those of ssqmoments16_single_nearby. */
+ * The I1 seeds are exactly those of ssqmoments16_single_nearby_r64. */
 static int seed_dual(int64_t n, double a, double b, double p, double q, coupled_seed *out)
 {
     b = fabs(b); q = fabs(q);
@@ -199,19 +199,14 @@ static inline vdd pack(dd x, dd y)
     return (vdd){v2_pair(x.hi,y.hi), v2_pair(x.lo,y.lo)};
 }
 
-int ssqmoments16_dual_nearby_i1(int64_t n, double a, double b, double p, double q, double *i12, double *i1)
+int ssqmoments16_dual_nearby_r64(int64_t n, double a, double b, double p, double q, double *i12, double *i1)
 {
     coupled_seed seed;
-    if (!seed_dual(n,a,b,p,q,&seed)) return 0;
+    if (!seed_dual(n,a,b,p,q,&seed)) return 1;
     double unused[24];
     pair_recurrence(n, a, fabs(b), p, fabs(q), pack(seed.m0,seed.x0), pack(seed.m1,seed.x1),
                     seed.bounds, i1 ? i1 : unused, i12, 0, 0, 0);
-    return 1;
-}
-
-int ssqmoments16_dual_nearby(int64_t n, double a, double b, double p, double q, double *i12)
-{
-    return ssqmoments16_dual_nearby_i1(n, a, b, p, q, i12, 0);
+    return 0;
 }
 
 /* One target per lane. The I1 recurrence uses the first coefficient
@@ -267,7 +262,7 @@ static inline void coupled_recurrence_two(int n, const coupled_seed s[2], v2 a, 
     }
 }
 
-int ssqmoments16_single_nearby_two(int64_t n, const double complex z[2], double *i1, double *i3)
+static int single_two(int64_t n, const double complex z[2], double *i1, double *i3)
 {
     if (n != 16 && n != 24) return 0;
     const v2 a = v2_pair(creal(z[0]), creal(z[1]));
@@ -291,8 +286,7 @@ int ssqmoments16_single_nearby_two(int64_t n, const double complex z[2], double 
     return 1;
 }
 
-int ssqmoments16_dual_nearby_two(int64_t n, const double complex z[2], const double complex w[2],
-                                  double *i12)
+static int dual_two(int64_t n, const double complex z[2], const double complex w[2], double *i12)
 {
     if (n != 16 && n != 24) return 0;
     coupled_seed seeds[2];
@@ -309,19 +303,19 @@ int ssqmoments16_dual_nearby_two(int64_t n, const double complex z[2], const dou
     return 1;
 }
 
-void ssqmoments16_apply_gl_neon(int64_t n, const double *hi, const double *lo, double *moments);
+int ssqmoments16_apply_gl_r64(int64_t n, const double *hi, const double *lo, double *moments);
 
 /* Two interior, nonreal swaps. Leave exterior roots and exceptional seeds
  * to the original single-root rule, which handles endpoint cancellation. */
-int ssqmoments16_remainder_neon(int64_t n, const double complex z[2], const double *t,
-                               const double *hi, const double *lo, int depth,
-                               double *w1, double complex c[2][3])
+static int remainder_two(int64_t n, const double complex z[2], const double *t,
+                         const double *hi, const double *lo, int depth,
+                         double *w1, double complex c[2][3])
 {
     const v2 a = v2_pair(creal(z[0]), creal(z[1]));
     const v2 b = v2_pair(cimag(z[0]), cimag(z[1]));
     if (depth < 1 || depth > 3 || fabs(a[0]) > 1 || fabs(a[1]) > 1) return 0;
-    if (!ssqmoments16_single_nearby_two(n,z,w1,0)) return 0;
-    ssqmoments16_apply_gl_neon(n,hi,lo,w1);
+    if (!single_two(n,z,w1,0)) return 0;
+    ssqmoments16_apply_gl_r64(n,hi,lo,w1);
 
     /* Endpoint terms for K3, K5, K7. Keep the sign of each imaginary part. */
     const v2 one = v2_splat(1), left = -one-a, right = one-a;
@@ -357,4 +351,52 @@ int ssqmoments16_remainder_neon(int64_t n, const double complex z[2], const doub
         }
     }
     return 1;
+}
+
+/* The direct weights of 1/|t-z| and, with w3, of 1/|t-z|^3. */
+static int weights_two(int64_t n, const double complex z[2], const double *t,
+                       const double *hi, const double *lo, double *w1, double *w3)
+{
+    if (!single_two(n,z,w1,w3)) return 0;
+    ssqmoments16_apply_gl_r64(n,hi,lo,w1);
+    if (w3) ssqmoments16_apply_gl_r64(n,hi,lo,w3);
+    for (int j = 0; j < 2; ++j)
+        for (int64_t k = 0; k < n; ++k) {
+            const double dist = hypot(t[k]-creal(z[j]),cimag(z[j]));
+            w1[n*j+k] *= dist;
+            if (w3) w3[n*j+k] *= dist*dist*dist;
+        }
+    return 1;
+}
+
+/* Two targets at a time. A last one alone, and both of a pair that a kernel
+ * above leaves, go to the caller. */
+int ssqmoments16_single_weights_r64(int64_t n, int64_t count, const double complex *z, const double *t,
+                                    const double *hi, const double *lo, int max_power,
+                                    double *w1, double *w3, int *done, double complex *c)
+{
+    int64_t left = count;
+    for (int64_t j = 0; j < count; ++j) done[j] = 0;
+    if (!c && max_power != 1 && max_power != 3) return 1;
+    for (int64_t j = 0; j+1 < count; j += 2) {
+        if (!(c ? remainder_two(n,z+j,t,hi,lo,(max_power-1)/2,w1+n*j,(double complex (*)[3])(c+3*j))
+                : weights_two(n,z+j,t,hi,lo,w1+n*j,max_power == 3 ? w3+n*j : 0))) continue;
+        done[j] = done[j+1] = 1;
+        left -= 2;
+    }
+    return left != 0;
+}
+
+int ssqmoments16_dual_weights_r64(int64_t n, int64_t count, const double complex *z, const double complex *w,
+                                  const double *hi, const double *lo, double *weights, int *done)
+{
+    int64_t left = count;
+    for (int64_t j = 0; j < count; ++j) done[j] = 0;
+    for (int64_t j = 0; j+1 < count; j += 2) {
+        if (!dual_two(n,z+j,w+j,weights+n*j)) continue;
+        ssqmoments16_apply_gl_r64(n,hi,lo,weights+n*j);
+        done[j] = done[j+1] = 1;
+        left -= 2;
+    }
+    return left != 0;
 }

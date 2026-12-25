@@ -27,7 +27,7 @@ int rf16_metal_destroy(rf16_metal_kernels *kernels);
  * Device arrays in Fortran order. offsets(patches+1) is int, a zero-based
  * nondecreasing prefix sum of target counts. gl(order) is a host array of the
  * distinct FP64 Gauss nodes; the call forms their barycentric weights in FP64,
- * as linepot16_build_ssq_weights_r64 does, since a pair product of 23
+ * as linepot_build_ssq_weights_r64 does, since a pair product of 23
  * differences would lose about five bits. Device inputs are float pairs:
  * tx(2,3,pairs), sx(2,order,3,3,patches), the samples of the three edges,
  * and coeff(2,16,3,3,patches), their first 16 Legendre coefficients. Supply
@@ -43,7 +43,7 @@ int rf16_metal_destroy(rf16_metal_kernels *kernels);
  * which the weights and the solid angle amplify by 1/Im z. Without them the
  * polish takes the pairs alone.
  *
- * Per pair and edge, as in linepot16_build_ssq_weights_r64 on Apple ARM64:
+ * Per pair and edge, as in linepot_build_ssq_weights_r64 on Apple ARM64:
  * the chord seed of line_quad_root_initial_guess_r64; Newton on the
  * coefficients, stopping as src/apple_arm64/refine_batch.c does when |dt| or
  * the predicted next step 4|C||dt|^2 is below 1e-15; the scalar Newton and
@@ -74,7 +74,7 @@ int rf16_metal_roots_ssq_r64(const rf16_metal_kernels *kernels, int patches, int
                              id<MTLBuffer> roots, id<MTLBuffer> steps, id<MTLBuffer> levels, id<MTLBuffer> seeds,
                              id<MTLBuffer> marked, id<MTLBuffer> polish_steps, id<MTLCommandBuffer> commands);
 
-/* The same in FP32, after rf16_cuda_roots_ssq_r32 (src/linux_cuda/fp32.md),
+/* The same in FP32, after rf16_cuda_roots_ssq_r32,
  * with its argument list. Inputs, arithmetic and outputs are FP32; there is
  * no retry in higher precision. tx(3,pairs), gl(order), a device array here,
  * sx(order,3,3,patches) and coeff(16,3,3,patches) are float; roots and seeds

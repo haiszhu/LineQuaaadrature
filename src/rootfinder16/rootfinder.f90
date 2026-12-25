@@ -1,76 +1,32 @@
-! From RRQ external/LineQuaaadrature/src/adaptive_mod.f90 at 1792137.
-! See LICENSE.
-module rootfinder16_mod
+! The roots of the squared distance between a target x and an edge gamma(t), -1 <= t <= 1: the complex t with
+!   (gamma(t)-x).(gamma(t)-x) = 0,
+! which come in conjugate pairs. The one nearest to [-1,1] sets how hard the edge's line integrals are and which rule
+! takes them. Three steps, for every order:
+!   1. Guess   line_quad_root_initial_guess_r64: project x on the chord between its two nearest nodes. The root of that
+!              straight line is t_projection + i distance/speed.
+!   2. Screen  line_quad_l4_screen_r64: keep the pairs whose guess lies in the Bernstein ellipse of one of the edge's
+!              16 panels at level 4. Only these need their root.
+!   3. Refine  line_quad_l4_refine_r64: Newton on gamma's Legendre series, and Muller where Newton does not converge.
+!              Order 16 refines the screened pairs. Orders 8 and 4 refine every pair, starting from the root of the edge's
+!              linear part, so they need neither guess nor screen.
+! An order's own arguments pick its version of line_quad_l4_refine_r64.
+!
+! The tuned kernels are tried first and return 0 when they did the work; the code here is what they compute, and runs
+! where they decline. Based on adaptive_mod.f90. See LICENSE.
+module rootfinder
   use iso_fortran_env, only: r64 => real64, int64
+  use iso_c_binding, only: c_int, c_int8_t
   use ieee_arithmetic, only: ieee_value, ieee_quiet_nan
-#if defined(ROOTFINDER16_APPLE_NEON) || defined(ROOTFINDER16_LINUX_X86)
-  use iso_c_binding, only: c_int, c_int8_t, c_int64_t, c_double, c_double_complex
-#endif
+  use rootfinder16_kernels_mod, only: initial_guesses, refine_newton, refine_edge
+  use rootfinder8_kernels_mod, only: refine_gl8
+  use rootfinder4_kernels_mod, only: refine_gl4
   implicit none
   private
   public :: line_quad_root_initial_guess_r64, line_quad_root_refine_r64, line_quad_l4_screen_r64, &
             line_quad_l4_refine_r64
-#ifdef ROOTFINDER16_APPLE_NEON
-  interface
-    subroutine initial_guesses_neon(m,tx,n,edges,tgl,sxbd,bounds,inverse_major,inverse_minor,tinit,marked,keep) &
-        bind(C,name='rootfinder16_initial_guesses_neon')
-      import c_int,c_int8_t,c_int64_t,c_double,c_double_complex
-      integer(c_int), value :: keep
-      integer(c_int64_t), value :: m,n,edges
-      real(c_double), intent(in) :: tx(3,m),tgl(n),sxbd(n,3,edges),bounds(8,edges)
-      real(c_double), value :: inverse_major,inverse_minor
-      complex(c_double_complex), intent(out) :: tinit(edges,m)
-      integer(c_int8_t), intent(out) :: marked(edges,m)
-    end subroutine
-
-    function refine_newton_neon(n, xhat, yhat, zhat, x0, y0, z0, tinit, troot) &
-        bind(C, name="rootfinder16_refine_newton_neon") result(converged)
-      import c_int, c_int64_t, c_double, c_double_complex
-      integer(c_int64_t), value :: n
-      real(c_double), intent(in) :: xhat(n), yhat(n), zhat(n)
-      real(c_double), value :: x0, y0, z0
-      complex(c_double_complex), value :: tinit
-      complex(c_double_complex), intent(out) :: troot
-      integer(c_int) :: converged
-    end function refine_newton_neon
-
-    subroutine refine_edge_neon(nc,coeff,count,pairs,tx,edges,edge,tinit,troot,ifconv) &
-        bind(C,name='rootfinder16_refine_edge_neon')
-      import c_int64_t,c_double,c_double_complex
-      integer(c_int64_t), value :: nc,count,edges,edge
-      real(c_double), intent(in) :: coeff(nc,3),tx(3,*)
-      integer(c_int64_t), intent(in) :: pairs(count)
-      complex(c_double_complex), intent(in) :: tinit(*)
-      complex(c_double_complex), intent(inout) :: troot(*)
-      integer(c_int64_t), intent(inout) :: ifconv(*)
-    end subroutine
+  interface line_quad_l4_refine_r64
+    procedure line_quad_l4_refine16_r64, line_quad_l4_refine8_r64, line_quad_l4_refine4_r64
   end interface
-#endif
-#ifdef ROOTFINDER16_LINUX_X86
-  interface
-    integer(c_int) function use_avx2() bind(C,name='rootfinder16_use_avx2')
-      import c_int
-    end function
-    subroutine seeds_avx2(m,tx,n,edges,tgl,sxbd,bounds,major,minor,tinit,marked,keep) bind(C,name='rootfinder16_seeds_avx2')
-      import c_int,c_int8_t,c_int64_t,c_double,c_double_complex
-      integer(c_int64_t),value :: m,n,edges
-      real(c_double),intent(in) :: tx(3,*),tgl(*),sxbd(n,3,*),bounds(8,*)
-      real(c_double),value :: major,minor
-      complex(c_double_complex),intent(out) :: tinit(edges,*)
-      integer(c_int8_t),intent(out) :: marked(edges,*)
-      integer(c_int),value :: keep
-    end subroutine
-    subroutine refine_avx2(nc,coeff,count,pairs,tx,edges,edge,tinit,troot,ifconv) bind(C,name='rootfinder16_refine_avx2')
-      import c_int64_t,c_double,c_double_complex
-      integer(c_int64_t),value :: nc,count,edges,edge
-      real(c_double),intent(in) :: coeff(nc,3),tx(3,*)
-      integer(c_int64_t),intent(in) :: pairs(*)
-      complex(c_double_complex),intent(in) :: tinit(*)
-      complex(c_double_complex),intent(inout) :: troot(*)
-      integer(c_int64_t),intent(inout) :: ifconv(*)
-    end subroutine
-  end interface
-#endif
 contains
   subroutine line_quad_root_initial_guess_r64(tj, xj, yj, zj, n, x0, y0, z0, tinit)
     ! Find complex initial guess for the closest-point root-finder.
@@ -118,7 +74,7 @@ contains
     !
     ! Implementation note (perf): the Newton/Muller hot loops use the FUSED
     ! scalar 3-term Legendre recurrence pattern from the legacy rootfinder()
-    ! in rrq-legacy/src/linequad.f. The Legendre values P_k(t) and
+    ! in linequad.f. The Legendre values P_k(t) and
     ! derivatives D_k(t) are streamed into the six scalar accumulators
     ! (cx, cy, cz, cxp, cyp, czp) on the fly via the pkm2/pkm1/dkm2/dkm1
     ! scalar history, so we never materialize a length-n P/D array and
@@ -142,14 +98,10 @@ contains
     real(r64), parameter :: tol = 1.0e-15_r64
     integer(8) :: iter, ell, i
 
-#ifdef ROOTFINDER16_APPLE_NEON
-    if (n == 16 .or. n == 24) then
-      if (refine_newton_neon(n, xhat, yhat, zhat, x0, y0, z0, tinit, troot) == 1) then
-        ifconv = 1_8
-        return
-      end if
+    if (refine_newton(n, xhat, yhat, zhat, x0, y0, z0, tinit, troot) == 0) then
+      ifconv = 1_8
+      return
     end if
-#endif
 
     ! P_0 = 1. Evaluate the displacement directly in both iterations.
     ! Rounding a short edge's global position before subtracting the
@@ -254,9 +206,7 @@ contains
     logical :: keep
     integer(int64) :: edge, i
     real(r64) :: rho,inverse_major,inverse_minor,bounds(8,edges),nan
-#if defined(ROOTFINDER16_APPLE_NEON) || defined(ROOTFINDER16_LINUX_X86)
     integer(c_int8_t) :: marked(edges,m)
-#endif
     keep=.false.
     if(present(all_seeds))keep=all_seeds
 
@@ -266,18 +216,11 @@ contains
     do edge=1,edges
       call screen_bounds(n,tgl,sxbd(:,:,edge),inverse_major,inverse_minor,bounds(:,edge))
     end do
-#ifdef ROOTFINDER16_LINUX_X86
-    if(use_avx2()/=0 .and. (n==16.or.n==24))then
-      call seeds_avx2(m,tx,n,edges,tgl,sxbd,bounds,inverse_major,inverse_minor,tinit,marked,merge(1,0,keep))
+    if (initial_guesses(m,tx,n,edges,tgl,sxbd,bounds,inverse_major,inverse_minor,tinit,marked, &
+                        merge(1_c_int,0_c_int,keep)) == 0) then
       needs_refine=marked/=0
       return
     end if
-#endif
-#ifdef ROOTFINDER16_APPLE_NEON
-    call initial_guesses_neon(m,tx,n,edges,tgl,sxbd,bounds,inverse_major,inverse_minor,tinit,marked, &
-                              merge(1_c_int,0_c_int,keep))
-    needs_refine=marked/=0
-#else
     nan=ieee_value(nan,ieee_quiet_nan)
     do i=1,m
       do edge=1,edges
@@ -292,7 +235,6 @@ contains
         needs_refine(edge,i)=inside_ellipse(tinit(edge,i),inverse_major,inverse_minor)
       end do
     end do
-#endif
   end subroutine line_quad_l4_screen_r64
 
   pure logical function inside_ellipse(z, inverse_major, inverse_minor)
@@ -380,7 +322,7 @@ contains
   end subroutine screen_bounds
 
   pure logical function beyond_reach(x0, bound)
-    ! Same operations as the NEON test, so both builds drop the same pairs.
+    ! Same operations as the tuned kernels, so every build drops the same pairs.
     real(r64), intent(in) :: x0(3), bound(8)
     real(r64) :: v(3), d(3), along
 
@@ -391,18 +333,16 @@ contains
     beyond_reach=d(1)*d(1)+d(2)*d(2)+d(3)*d(3)>bound(8)
   end function beyond_reach
 
-  subroutine line_quad_l4_refine_r64(m, tx, nc, edges, coeff, tinit, needs_refine, troot, ifconv)
+  subroutine line_quad_l4_refine16_r64(m, tx, nc, edges, coeff, tinit, needs_refine, troot, ifconv)
     ! Refine every marked pair of an L4 screen. coeff(:,:,edge) holds the first
     ! nc Legendre coefficients of the edge's x, y and z samples. Roots and flags
     ! are written only for marked pairs, with the conventions of
     ! line_quad_root_refine_r64.
     !
-    ! On Linux x86-64 AVX2 refines four centered roots with Newton,
-    ! refilling lanes as they finish. Failed lanes restart from tinit
-    ! in the scalar Newton and Muller solver.
-    ! On Apple ARM64 a NEON kernel runs Newton for four roots at a time and
-    ! stops a root once its predicted next step is below 1e-15. Pairs that it
-    ! cannot finish rerun with line_quad_root_refine_r64 from tinit.
+    ! The tuned kernel runs Newton for four roots at a time, refills a lane as
+    ! soon as its root is done, and stops a root once its predicted next step is
+    ! below 1e-15. Pairs that it cannot finish, and every pair where it
+    ! declines, run with line_quad_root_refine_r64 from tinit.
     integer(int64), intent(in) :: m, nc, edges
     real(r64), intent(in) :: tx(3,m), coeff(nc,3,edges)
     complex(r64), intent(in) :: tinit(edges,m)
@@ -411,11 +351,8 @@ contains
     integer(int64), intent(inout) :: ifconv(edges,m)
     integer(int64), parameter :: chunk=256
     integer(int64) :: pairs(chunk), count, edge, i, j, first
+    logical :: tuned
 
-#ifdef ROOTFINDER16_LINUX_X86
-    logical :: vector
-    vector=use_avx2()/=0.and.nc>=2.and.nc<=24
-#endif
     do edge=1,edges
       first=1
       do while (first<=m)
@@ -428,42 +365,174 @@ contains
         end do
         first=j
         if (count==0) cycle
-#ifdef ROOTFINDER16_LINUX_X86
-        if (vector) then
-          call refine_avx2(nc,coeff(:,:,edge),count,pairs,tx,edges,edge-1,tinit,troot,ifconv)
-          do i=1,count
-            j=pairs(i)+1
-            if (ifconv(edge,j)/=1) call line_quad_root_refine_r64(coeff(:,1,edge),coeff(:,2,edge), &
-                 coeff(:,3,edge),nc,tx(1,j),tx(2,j),tx(3,j),tinit(edge,j),troot(edge,j),ifconv(edge,j))
-          end do
-          cycle
-        end if
-#endif
-#ifdef ROOTFINDER16_APPLE_NEON
-        if (nc>=2.and.nc<=24) then
-          call refine_edge_neon(nc,coeff(:,:,edge),count,pairs,tx,edges,edge-1,tinit,troot,ifconv)
-          do i=1,count
-            j=pairs(i)+1
-            if (ifconv(edge,j)/=1) call line_quad_root_refine_r64(coeff(:,1,edge),coeff(:,2,edge), &
-                 coeff(:,3,edge),nc,tx(1,j),tx(2,j),tx(3,j),tinit(edge,j),troot(edge,j),ifconv(edge,j))
-          end do
-          cycle
-        end if
-#endif
+        tuned=refine_edge(nc,coeff(:,:,edge),count,pairs,tx,edges,edge-1,tinit,troot,ifconv)==0
         do i=1,count
           j=pairs(i)+1
+          if (tuned.and.ifconv(edge,j)==1) cycle
           call line_quad_root_refine_r64(coeff(:,1,edge),coeff(:,2,edge),coeff(:,3,edge),nc, &
                tx(1,j),tx(2,j),tx(3,j),tinit(edge,j),troot(edge,j),ifconv(edge,j))
         end do
       end do
     end do
-  end subroutine line_quad_l4_refine_r64
-end module rootfinder16_mod
+  end subroutine line_quad_l4_refine16_r64
 
-! Keep the original module import valid for callers of the L4 screen.
-module rootfinder16_screen_mod
-  use rootfinder16_mod, only: line_quad_l4_screen_r64
-  implicit none
-  private
-  public :: line_quad_l4_screen_r64
-end module rootfinder16_screen_mod
+  subroutine line_quad_l4_refine8_r64(m,tx,edges,coeff,troot,ifconv)
+    ! The root troot(e,j), Im > 0, of |edge_e(t)-tx(:,j)|^2 = 0 for every
+    ! pair. coeff(:,k,e) holds the Legendre coefficients of coordinate k.
+    ! No initial guess is needed: a step solves the linear part of the edge
+    ! exactly,
+    !   dt = -F/(G+S), S^2 = G^2-A*F, F = r.r, G = r.r', A = r'.r',
+    ! so its error is the curvature times dt^2 however close the two conjugate
+    ! roots are. The root carries rounding of |edge-x| only, and Im(troot) of a
+    ! close target needs no polish. ifconv is 1 where the pair converged.
+    integer(int64), intent(in) :: m,edges
+    real(r64), intent(in) :: tx(3,m),coeff(8,3,edges)
+    complex(r64), intent(out) :: troot(edges,m)
+    integer(int64), intent(out) :: ifconv(edges,m)
+    real(r64) :: offset(3),slope2,along,across
+    integer(int64) :: e,j
+    real(r64) :: c(0:7,3),bow2,step2
+    complex(r64) :: z,dz,s
+    integer :: it,k
+
+    if (m<1 .or. edges<1) return
+    if (refine_gl8(m,tx,edges,coeff,troot,ifconv)/=0) then
+      do e=1,edges
+        associate (l=>coeff(:,:,e))
+          c(0,:)=l(1,:)-0.5_r64*l(3,:)+0.375_r64*l(5,:)-0.3125_r64*l(7,:)
+          c(1,:)=l(2,:)-1.5_r64*l(4,:)+1.875_r64*l(6,:)-2.1875_r64*l(8,:)
+          c(2,:)=1.5_r64*l(3,:)-3.75_r64*l(5,:)+6.5625_r64*l(7,:)
+          c(3,:)=2.5_r64*l(4,:)-8.75_r64*l(6,:)+19.6875_r64*l(8,:)
+          c(4,:)=4.375_r64*l(5,:)-19.6875_r64*l(7,:)
+          c(5,:)=7.875_r64*l(6,:)-43.3125_r64*l(8,:)
+          c(6,:)=14.4375_r64*l(7,:)
+          c(7,:)=26.8125_r64*l(8,:)
+          slope2=sum(l(2,:)**2)
+        end associate
+        ! A bound for the curvature on |t| < 1.
+        bow2=0
+        do k=2,7
+          bow2=bow2+1.5_r64*(k*(k-1))**2*sum(c(k,:)**2)/slope2
+        end do
+        do j=1,m
+          z=dot_product(tx(:,j)-coeff(1,:,e),coeff(2,:,e))/slope2
+          ! Three steps with the terms up to t^3, t^5 and t^7. The last repeats.
+          call step(3,z,dz,s)
+          z=upper(z+dz)
+          call step(5,z,dz,s)
+          z=upper(z+dz)
+          ifconv(e,j)=0
+          do it=1,12
+            call step(7,z,dz,s)
+            z=upper(z+dz)
+            step2=abs2(dz)
+            ! One more value of r.r with the same slope squares the error again.
+            dz=-square(z)/(2*s)
+            z=upper(z+dz)
+            if (4*bow2*step2*abs2(dz)<=1.e-24_r64*aimag(z)**2+1.e-60_r64) then
+              ifconv(e,j)=1
+              exit
+            end if
+          end do
+          troot(e,j)=z
+        end do
+      end do
+    end if
+    do j=1,m
+      do e=1,edges
+        if (ifconv(e,j)==1) cycle
+        offset=tx(:,j)-coeff(1,:,e)
+        slope2=sum(coeff(2,:,e)**2)
+        along=dot_product(offset,coeff(2,:,e))/slope2
+        across=norm2(offset-along*coeff(2,:,e))/sqrt(slope2)
+        call line_quad_root_refine_r64(coeff(:,1,e),coeff(:,2,e),coeff(:,3,e),8_int64, &
+             tx(1,j),tx(2,j),tx(3,j),cmplx(along,across,kind=r64),troot(e,j),ifconv(e,j))
+      end do
+    end do
+
+  contains
+
+    subroutine step(n,z,dz,s)
+      integer, intent(in) :: n
+      complex(r64), intent(in) :: z
+      complex(r64), intent(out) :: dz,s
+      complex(r64) :: p,d,f,g,a
+      integer :: i,k
+      f=0
+      g=0
+      a=0
+      do k=1,3
+        p=c(n,k)
+        d=0
+        do i=n-1,1,-1
+          d=d*z+p
+          p=p*z+c(i,k)
+        end do
+        d=d*z+p
+        p=p*z+(c(0,k)-tx(k,j))
+        f=f+p*p
+        g=g+p*d
+        a=a+d*d
+      end do
+      s=sqrt(g*g-a*f)
+      if (aimag(s)<0) s=-s
+      if (aimag(s)<1.e-30_r64) s=cmplx(real(s,r64),1.e-30_r64,kind=r64)
+      dz=-f/(g+s)
+    end subroutine
+
+    complex(r64) function square(z) result(f)
+      complex(r64), intent(in) :: z
+      complex(r64) :: p
+      integer :: i,k
+      f=0
+      do k=1,3
+        p=c(7,k)
+        do i=6,1,-1
+          p=p*z+c(i,k)
+        end do
+        p=p*z+(c(0,k)-tx(k,j))
+        f=f+p*p
+      end do
+    end function
+
+    complex(r64) function upper(z)
+      complex(r64), intent(in) :: z
+      upper=cmplx(real(z,r64),max(abs(aimag(z)),1.e-15_r64),kind=r64)
+    end function
+
+    real(r64) function abs2(z)
+      complex(r64), intent(in) :: z
+      abs2=real(z,r64)**2+aimag(z)**2
+    end function
+  end subroutine
+
+  subroutine line_quad_l4_refine4_r64(m,tx,edges,coeff,tol,troot,ifconv)
+    ! The root troot(e,j) of |edge_e(t)-tx(:,j)|^2 = 0 for every pair.
+    ! coeff(:,k,e) holds the Legendre coefficients of coordinate k. Newton
+    ! starts from the root of the edge's linear part, whose imaginary part is
+    ! positive, and stops once a step is below tol. Next to an edge the tuned
+    ! kernel makes the error small against Im(troot) too, and keeps
+    ! |Im(troot)| at 1e-13 or more. ifconv is 1 where the pair converged.
+    ! Pairs the kernel leaves, and every pair where there is none, take
+    ! line_quad_root_refine_r64 with its 1e-15.
+    integer(int64), intent(in) :: m,edges
+    real(r64), intent(in) :: tx(3,m),coeff(4,3,edges),tol
+    complex(r64), intent(out) :: troot(edges,m)
+    integer(int64), intent(out) :: ifconv(edges,m)
+    real(r64) :: offset(3),slope2,along
+    integer(int64) :: e,j
+
+    if (m<1 .or. edges<1) return
+    if (refine_gl4(m,tx,edges,coeff,tol,troot,ifconv)==0) return
+    do j=1,m
+      do e=1,edges
+        if (ifconv(e,j)==1) cycle
+        offset=tx(:,j)-coeff(1,:,e)
+        slope2=sum(coeff(2,:,e)**2)
+        along=dot_product(offset,coeff(2,:,e))/slope2
+        call line_quad_root_refine_r64(coeff(:,1,e),coeff(:,2,e),coeff(:,3,e),4_int64,tx(1,j),tx(2,j),tx(3,j), &
+             cmplx(along,sqrt(max(0._r64,sum(offset**2)/slope2-along**2)),kind=r64),troot(e,j),ifconv(e,j))
+      end do
+    end do
+  end subroutine
+end module rootfinder

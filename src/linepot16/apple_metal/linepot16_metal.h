@@ -50,7 +50,7 @@ int linepot16_metal_uniform_r64(const linepot16_metal_kernels *kernels, int patc
                                 id<MTLCommandBuffer> commands);
 
 /* The same in FP32, after linepot16_cuda_uniform_r32
- * (src/linux_cuda/fp32.md), with its argument list. Every floating-point
+ *, with its argument list. Every floating-point
  * array is float: tx(3,pairs), sxbd(3,q,3,patches), wparam(q), w1 and w3
  * (order,3,pairs), and pt(order,q), the transposed table
  * pt = transpose(real(p,c_float)) of the CPU's p(q,order). Centre targets and

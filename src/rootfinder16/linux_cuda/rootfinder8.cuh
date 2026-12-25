@@ -1,4 +1,4 @@
-// Order 8: the root of the squared distance on one edge, for device code. The CPU has it in rootfinder8.f90.
+// Order 8: the root of the squared distance on one edge, for device code. The CPU has it in rootfinder.f90.
 // The other order-8 headers of the line quadrature take their complex numbers from here.
 #pragma once
 #include <cuda_runtime.h>

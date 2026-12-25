@@ -145,10 +145,10 @@ static inline void guess_four(int64_t n, const double *edge, const double *tgl,
 
 /* tinit and marked are column-major (edges, m) arrays. bounds holds 8 values
  * per edge, from the Fortran screen. */
-void rootfinder16_initial_guesses_neon(int64_t m, const double *tx, int64_t n, int64_t edges,
-                                 const double *tgl, const double *sxbd, const double *bounds,
-                                 double inverse_major, double inverse_minor,
-                                 double _Complex *tinit, int8_t *marked, int all_seeds)
+int rootfinder16_initial_guesses_r64(int64_t m, const double *tx, int64_t n, int64_t edges,
+                                     const double *tgl, const double *sxbd, const double *bounds,
+                                     double inverse_major, double inverse_minor,
+                                     double _Complex *tinit, int8_t *marked, int all_seeds)
 {
     double _Complex rejected;
     __real__ rejected = NAN;
@@ -243,4 +243,5 @@ void rootfinder16_initial_guesses_neon(int64_t m, const double *tx, int64_t n, i
             }
         }
     }
+    return 0;
 }

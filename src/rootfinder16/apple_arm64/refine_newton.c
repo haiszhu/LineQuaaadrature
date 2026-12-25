@@ -23,10 +23,11 @@ static inline float64x2_t complex_mul(float64x2_t a, float64x2_t b)
                     vmulq_laneq_f64(rotate_sign, b, 1));
 }
 
-int rootfinder16_refine_newton_neon(int64_t n, const double *xhat, const double *yhat,
-                                    const double *zhat, double x0, double y0, double z0,
-                                    double _Complex initial, double _Complex *root)
+int rootfinder16_refine_newton_r64(int64_t n, const double *xhat, const double *yhat,
+                                   const double *zhat, double x0, double y0, double z0,
+                                   double _Complex initial, double _Complex *root)
 {
+    if (n != 16 && n != 24) return 1;
     const float64x2_t one = {1, 0}, zero = {0, 0}, rotate_sign = {-1, 1};
     const float64x2_t target_x = {x0, 0}, target_y = {y0, 0}, target_z = {z0, 0};
     float64x2_t t = {creal(initial), cimag(initial)};
@@ -75,15 +76,15 @@ int rootfinder16_refine_newton_neon(int64_t n, const double *xhat, const double 
                                   complex_mul(z,zp));
         double den = vaddvq_f64(vmulq_f64(fp,fp));
         /* Leave extreme scales and non-finite denominators to Fortran. */
-        if (!(den > DBL_MIN && den < DBL_MAX/4)) return 0;
+        if (!(den > DBL_MIN && den < DBL_MAX/4)) return 1;
         float64x2_t inverse = vmulq_n_f64(vmulq_f64(fp,rotate_sign),0.5/den);
         float64x2_t dt = complex_mul(f,inverse);
         t = vaddq_f64(t,dt);
         if (vaddvq_f64(vmulq_f64(dt,dt)) < tol*tol) {
             __real__ *root = vgetq_lane_f64(t,0);
             __imag__ *root = vgetq_lane_f64(t,1);
-            return 1;
+            return 0;
         }
     }
-    return 0;
+    return 1;
 }

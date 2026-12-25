@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-int linepot16_use_ssq_avx2(void)
+static int use_avx2(void)
 {
     const char *b=getenv("LP16_LAPLACE_BACKEND");
     return b && !strcmp(b,"avx2") && __builtin_cpu_supports("avx2");
@@ -38,8 +38,8 @@ static inline complex4 divide(complex4 z, divisor d)
 
 /* Each lane owns an (edge, target) pair, indexed from one by Fortran.
  * Subtract the target before interpolation and reduce in GL node order. */
-void linepot16_polish_avx2(int64_t n, const double *tx, const double *sx, const int64_t ids[4][2],
-                           const double *gl, const double *lambda, double complex z[4])
+static void polish_four(int64_t n, const double *tx, const double *sx, const int64_t ids[4][2],
+                        const double *gl, const double *lambda, double complex z[4])
 {
     vec relative[24][3], zr, zi, target[3];
     const double *s[4];
@@ -92,7 +92,7 @@ void linepot16_polish_avx2(int64_t n, const double *tx, const double *sx, const 
             if (!(active & (1<<j))) continue;
             zr[j] -= step.re[j];
             zi[j] -= step.im[j];
-            if (hypot(step.re[j],step.im[j]) <= 1e-8*fabs(zi[j])) active &= ~(1<<j);
+            if (step.re[j]*step.re[j]+step.im[j]*step.im[j] <= 1e-16*zi[j]*zi[j]) active &= ~(1<<j);
         }
         if (!active) break;
     }
@@ -101,7 +101,7 @@ void linepot16_polish_avx2(int64_t n, const double *tx, const double *sx, const 
 
 /* GL16/24 are complete groups of four nodes. Unrequested powers retain
  * their NaNs. The extra seventh power is optional in the Fortran API. */
-void linepot16_ssq_scale_avx2(int64_t n,const double *tx,const double *sx,
+static void scale(int64_t n,const double *tx,const double *sx,
        const double *w1,const double *w3,const double *w5,double *e1,double *e3,
        double *e5,const double *w7,double *e7)
 {
@@ -118,3 +118,30 @@ void linepot16_ssq_scale_avx2(int64_t n,const double *tx,const double *sx,
     }
 }
 #pragma GCC pop_options
+
+/* Four lanes. A short group repeats its last root in the lanes left over. */
+int linepot16_polish_r64(int64_t n, int64_t count, const double *tx, const double *sx, const int64_t (*ids)[2],
+                         const double *gl, const double *lambda, double complex *z)
+{
+    if ((n != 16 && n != 24) || !use_avx2()) return 1;
+    int64_t pairs[4][2];
+    double complex roots[4];
+    for (int64_t j = 0; j < 4; ++j) {
+        const int64_t k = j < count ? j : count-1;
+        pairs[j][0] = ids[k][0];
+        pairs[j][1] = ids[k][1];
+        roots[j] = z[k];
+    }
+    polish_four(n, tx, sx, (const int64_t (*)[2])pairs, gl, lambda, roots);
+    for (int64_t j = 0; j < count; ++j) z[j] = roots[j];
+    return 0;
+}
+
+int linepot16_ssq_scale_r64(int64_t n, const double *tx, const double *sx,
+                            const double *w1, const double *w3, const double *w5, double *e1, double *e3,
+                            double *e5, const double *w7, double *e7)
+{
+    if ((n != 16 && n != 24) || !use_avx2()) return 1;
+    scale(n, tx, sx, w1, w3, w5, e1, e3, e5, w7, e7);
+    return 0;
+}

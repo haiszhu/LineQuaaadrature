@@ -1,6 +1,6 @@
 // Singularity-swap line weights of triangular patches in FP32, one source
 // patch per threadgroup and one thread per level-4 target-edge pair, after
-// src/linux_cuda/ssq_fp32.cu (ssq16_cuda_weights_r32, src/linux_cuda/fp32.md).
+// src/linux_cuda/ssq_fp32.cu (ssq16_cuda_weights_r32).
 // With z = a + ib the root of the pair's squared distance and r(t) = |t - z|,
 //   S_j = sum_k leg(k+1,j) H_k,   H_k = int P_k/r over [-1,1],
 //   w1(j) = r(t_j) S_j,

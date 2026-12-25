@@ -1,19 +1,44 @@
-module linepot16_line_weights_mod
+! Weights at the Gauss nodes t_j of an edge y(t), t in [-1,1], for the integrals of a smooth f over a power of the
+! distance R(t) = |y(t)-x| to a target x:
+!
+!     int f(t)/R(t)^p dt = sum_j weff_p(j) f(t_j) ,   weff_p = w_p/R^p ,   p = 1, 3, 5, 7 .
+!
+! The steps, for every order:
+!   1. Root      R^2 has a complex root z near the edge, and how close it is to [-1,1] decides the rest (rootfinder16).
+!   2. Level     rfc = 0 to 3 is the coarsest of up to four uniform subdivisions of the edge whose Gauss rule is accurate:
+!                the Bernstein ellipses of its panels leave z outside. rfc = 4 if none does.
+!   3. Uniform   rfc = 0 to 3: the Gauss rule wparam on the level's nodes s_q, with f interpolated there by the matrix p:
+!                weff_p(j) = sum_q p(q,j) wparam(q)/R(s_q)^p.
+!   4. Swap      rfc = 4: 1/R^p = (|t-z|/R)^p / |t-z|^p. The first factor is smooth. The second integrates in closed form,
+!                with nodal weights lambda_p (ssqmoments16), so that w_p = lambda_p |t-z|^p. Or lambda_1 serves every
+!                power, and correction returns what it misses of the higher ones.
+! linepot_build_ssq_weights_r64 takes steps 1, 2 and 4, and linepot_line3weights_uniform_refinement_r64 step 3. An order's
+! own arguments pick its version. Order 4 has no step 3 here: solidangle16 sums its levels together with the solid angle.
+!
+! The tuned kernels are tried first and return 0 when they did the work; the code here is what they compute, and runs
+! where they decline.
+module linepot_line_weights_mod
   use iso_fortran_env, only: int32, int64, real64
   use ieee_arithmetic, only: ieee_value, ieee_quiet_nan
-  use rootfinder16_mod, only: line_quad_l4_screen_r64, &
-      line_quad_l4_refine_r64
+  use iso_c_binding, only: c_int
+  use rootfinder, only: line_quad_l4_screen_r64, line_quad_l4_refine_r64
   use line_ssq_moments, only: rsqrt_pow_integrals_r64, rsqrt_pow_integrals_apply_gl_transform_r64, &
       rsqrt_pow_remainder_moments_r64
-#ifdef LINEPOT16_APPLE_SME
-  use line_ssq_moments, only: rsqrt_pow_integrals_two_r64
-#endif
-#if defined(LINEPOT16_APPLE_SME) || defined(LINEPOT16_LINUX_X86)
-  use iso_c_binding, only: c_int, c_int64_t, c_double, c_double_complex
-#endif
+  use ssqmoments16_kernels_mod, only: single_weights
+  use linepot16_kernels_mod, only: uniform_weights, polish_roots, ssq_scale
+  use linepot8_kernels_mod, only: ssq_gl8, line3_uniform_gl8
+  use linepot4_kernels_mod, only: levels_gl4
   implicit none
   private
-  public :: linepot16_line3weights_uniform_refinement_r64, linepot16_build_ssq_weights_r64
+  public :: linepot_line3weights_uniform_refinement_r64, linepot_build_ssq_weights_r64
+  public :: linepot8_build_ssq_weights_r64      ! for a caller with a flat correction, which the shared name cannot match
+
+  interface linepot_line3weights_uniform_refinement_r64
+    module procedure linepot16_line3weights_uniform_refinement_r64, linepot8_line3weights_uniform_refinement_r64
+  end interface
+  interface linepot_build_ssq_weights_r64
+    module procedure linepot16_build_ssq_weights_r64, linepot8_build_ssq_weights_r64, linepot4_build_ssq_weights_r64
+  end interface
 
   interface
     subroutine dgemm(transa,transb,m,n,k,alpha,a,lda,b,ldb,beta,c,ldc)
@@ -24,92 +49,6 @@ module linepot16_line_weights_mod
       real(real64), intent(inout) :: c(ldc,*)
     end subroutine
   end interface
-
-#ifdef LINEPOT16_APPLE_SME
-  ! NEON inverse powers accumulated on SME where linepot16_sme_available()
-  ! answers nonzero, through dgemm otherwise.
-  interface
-    subroutine polish_neon(n,tx0,sx0,tx1,sx1,tgl,lambda,z) bind(C,name='linepot16_polish_neon')
-      import c_int64_t,c_double,c_double_complex
-      integer(c_int64_t), value :: n
-      real(c_double), intent(in) :: tx0(*),sx0(*),tx1(*),sx1(*),tgl(*),lambda(*)
-      complex(c_double_complex), intent(inout) :: z(2)
-    end subroutine
-#ifdef SSQMOMENTS16_APPLE_NEON
-    integer(c_int) function remainder_neon(n,z,t,hi,lo,depth,w1,c) bind(C,name='ssqmoments16_remainder_neon')
-      import c_int,c_int64_t,c_double,c_double_complex
-      integer(c_int64_t), value :: n
-      integer(c_int), value :: depth
-      complex(c_double_complex), intent(in) :: z(2)
-      real(c_double), intent(in) :: t(n),hi(n,n),lo(n,n)
-      real(c_double), intent(out) :: w1(n,2)
-      complex(c_double_complex), intent(out) :: c(3,2)
-    end function
-#endif
-    subroutine sme_weights(n,nq,batch,stride,sx,p,sx0,tx,ids,w1,w3,w5,e1,e3,e5,work,max_power,w7,e7) &
-        bind(C,name='linepot16_sme_weights')
-      import c_int64_t,c_double
-      integer(c_int64_t), value :: n,nq,batch,stride,max_power
-      real(c_double), intent(in) :: sx(*),p(*),sx0(*),tx(*)
-      integer(c_int64_t), intent(in) :: ids(*)
-      real(c_double), intent(inout) :: w1(*),w3(*),w5(*),e1(*),e3(*),e5(*),work(*)
-      real(c_double), intent(inout), optional :: w7(*),e7(*)
-    end subroutine
-    subroutine identity_weights(n,batch,stride,sx,wt,tx,ids,w1,w3,w5,e1,e3,e5,max_power,w7,e7) &
-        bind(C,name='linepot16_line3_identity')
-      import c_int64_t,c_double
-      integer(c_int64_t), value :: n,batch,stride,max_power
-      real(c_double), intent(in) :: sx(*),wt(*),tx(*)
-      integer(c_int64_t), intent(in) :: ids(*)
-      real(c_double), intent(inout) :: w1(*),w3(*),w5(*),e1(*),e3(*),e5(*)
-      real(c_double), intent(inout), optional :: w7(*),e7(*)
-    end subroutine
-  end interface
-#endif
-
-#ifdef LINEPOT16_LINUX_X86
-  interface
-    integer(c_int) function use_ssq_avx2() bind(C,name='linepot16_use_ssq_avx2')
-      import c_int
-    end function
-    subroutine polish_avx2(n,tx,sx,ids,tgl,lambda,z) bind(C,name='linepot16_polish_avx2')
-      import c_int64_t,c_double,c_double_complex
-      integer(c_int64_t),value :: n
-      integer(c_int64_t),intent(in) :: ids(2,4)
-      real(c_double),intent(in) :: tx(*),sx(*),tgl(*),lambda(*)
-      complex(c_double_complex),intent(inout) :: z(4)
-    end subroutine
-#ifdef SSQMOMENTS16_LINUX_X86
-    integer(c_int) function single_four(n,z,t,hi,lo,depth,w1,w3,c) bind(C,name='ssqmoments16_single_four')
-      import c_int,c_int64_t,c_double,c_double_complex
-      integer(c_int64_t),value :: n
-      integer(c_int),value :: depth
-      complex(c_double_complex),intent(in) :: z(4)
-      real(c_double),intent(in) :: t(n),hi(n,n),lo(n,n)
-      real(c_double),intent(out) :: w1(n,4),w3(n,4)
-      complex(c_double_complex),intent(out) :: c(3,4)
-    end function
-#endif
-    subroutine ssq_scale_avx2(n,tx,sx,w1,w3,w5,e1,e3,e5,w7,e7) bind(C,name='linepot16_ssq_scale_avx2')
-      import c_int64_t,c_double
-      integer(c_int64_t),value :: n
-      real(c_double),intent(in) :: tx(*),sx(*),w1(*),w3(*),w5(*)
-      real(c_double),intent(out) :: e1(*),e3(*),e5(*)
-      real(c_double),intent(in),optional :: w7(*)
-      real(c_double),intent(out),optional :: e7(*)
-    end subroutine
-    integer(c_int) function try_uniform_avx2(n,nref,batch,stride,sx,wparam,packed_p,sx0,tx,ids,power, &
-         w1,w3,w5,e1,e3,e5,w7,e7) bind(C,name='linepot16_try_uniform_avx2')
-      import c_int,c_int64_t,c_double
-      integer(c_int64_t), value :: n,nref,batch,stride,power
-      real(c_double), intent(in) :: sx(*),wparam(*),sx0(*),tx(*)
-      real(c_double), intent(in), optional :: packed_p(*)
-      integer(c_int64_t), intent(in) :: ids(*)
-      real(c_double), intent(inout) :: w1(*),w3(*),w5(*),e1(*),e3(*),e5(*)
-      real(c_double), intent(inout), optional :: w7(*),e7(*)
-    end function
-  end interface
-#endif
 
 contains
 
@@ -129,18 +68,13 @@ contains
 
     real(real64), allocatable :: kernel(:,:,:), effective(:,:,:)
     real(real64) :: d(3), r2, r, inv2
-    integer(int64) :: offset(0:4), targets(m)
+    integer(int64) :: offset(0:4)
+    integer(int64), allocatable :: targets(:)
     integer(int64) :: e, i, j, lo, hi, batch, k, row
-    integer :: level, power
-#if defined(LINEPOT16_APPLE_SME) || defined(LINEPOT16_LINUX_X86)
-    logical :: fused, identity
-#endif
-#ifdef LINEPOT16_APPLE_SME
     integer(int64) :: npowers
+    integer :: level, power
+    logical :: fused, identity
     real(real64), allocatable :: packed_p(:,:), work(:)
-#elif defined(LINEPOT16_LINUX_X86)
-    real(real64), allocatable :: packed_p(:,:)
-#endif
 
     if (m == 0 .or. sbdnp == 0 .or. nquad == 0) return
     power = 5
@@ -149,9 +83,9 @@ contains
         error stop 'linepot16_line3weights_uniform_refinement_r64: max_power must be 1, 3, 5 or 7'
     if (power == 7 .and. .not. (present(w7) .and. present(weff7))) &
         error stop 'linepot16_line3weights_uniform_refinement_r64: max_power = 7 needs w7 and weff7'
-#ifdef LINEPOT16_APPLE_SME
+    allocate(targets(m))
     if (nquad == 16 .or. nquad == 24) then
-      ! Inverse powers for the largest edge-level batch: 24 values per node and
+      ! Scratch of the tuned kernel. Inverse powers for the largest edge-level batch: 24 values per node and
       ! 8-target block, 32 with 1/R^7.
       npowers = 0
       do level = 1, 4
@@ -163,7 +97,6 @@ contains
       k = max(3,(power+1)/2)
       allocate(work(24*((m+7)/8)+k*nquad*m+16+8*k*npowers))
     end if
-#endif
 
     offset(0) = 0
     do level = 1, 4
@@ -173,7 +106,8 @@ contains
     do level = 1, 4
       lo = offset(level-1)+1
       hi = offset(level)
-#if defined(LINEPOT16_APPLE_SME) || defined(LINEPOT16_LINUX_X86)
+      ! The tuned kernel takes P times the weights, or no P where the level is
+      ! the edge's own nodes.
       fused = (nquad == 16 .or. nquad == 24) .and. nq(level) > 0 .and. mod(nq(level),8_int64) == 0
       identity = .false.
       if (fused .and. level == 1 .and. nq(level) == nquad) then
@@ -190,7 +124,6 @@ contains
           packed_p(:,j) = p(row,:)*wparam(row)
         end do
       end if
-#endif
       do e = 1, sbdnp
         batch = 0
         do i = 1, m
@@ -199,39 +132,15 @@ contains
           targets(batch) = i
         end do
         if (batch == 0) cycle
-#ifdef LINEPOT16_APPLE_SME
-        if (identity .and. power == 7) then
-          call identity_weights(nquad,batch,nquad*sbdnp,sxbd0(1,1,e),wparam(lo),tx,targets, &
-              w1(1,e,1),w3(1,e,1),w5(1,e,1),weff1(1,e,1),weff3(1,e,1),weff5(1,e,1),int(power,int64), &
-              w7(1,e,1),weff7(1,e,1))
-          cycle
-        else if (identity) then
-          call identity_weights(nquad,batch,nquad*sbdnp,sxbd0(1,1,e),wparam(lo),tx,targets, &
-              w1(1,e,1),w3(1,e,1),w5(1,e,1),weff1(1,e,1),weff3(1,e,1),weff5(1,e,1),int(power,int64))
-          cycle
-        end if
         if (fused .and. power == 7) then
-          call sme_weights(nquad,nq(level),batch,nquad*sbdnp,sxbd(1,lo,e),packed_p,sxbd0(1,1,e),tx,targets, &
-              w1(1,e,1),w3(1,e,1),w5(1,e,1),weff1(1,e,1),weff3(1,e,1),weff5(1,e,1),work,int(power,int64), &
-              w7(1,e,1),weff7(1,e,1))
-          cycle
-        else if (fused) then
-          call sme_weights(nquad,nq(level),batch,nquad*sbdnp,sxbd(1,lo,e),packed_p,sxbd0(1,1,e),tx,targets, &
-              w1(1,e,1),w3(1,e,1),w5(1,e,1),weff1(1,e,1),weff3(1,e,1),weff5(1,e,1),work,int(power,int64))
-          cycle
-        end if
-#endif
-#ifdef LINEPOT16_LINUX_X86
-        if (fused .and. power == 7) then
-          if(try_uniform_avx2(nquad,nq(level),batch,nquad*sbdnp,sxbd(1,lo,e),wparam(lo),packed_p, &
+          if (uniform_weights(nquad,nq(level),batch,nquad*sbdnp,sxbd(1,lo,e),wparam(lo),packed_p, &
                sxbd0(1,1,e),tx,targets,int(power,int64),w1(1,e,1),w3(1,e,1),w5(1,e,1), &
-               weff1(1,e,1),weff3(1,e,1),weff5(1,e,1),w7(1,e,1),weff7(1,e,1))/=0)cycle
+               weff1(1,e,1),weff3(1,e,1),weff5(1,e,1),work,w7(1,e,1),weff7(1,e,1)) == 0) cycle
         else if (fused) then
-          if(try_uniform_avx2(nquad,nq(level),batch,nquad*sbdnp,sxbd(1,lo,e),wparam(lo),packed_p, &
+          if (uniform_weights(nquad,nq(level),batch,nquad*sbdnp,sxbd(1,lo,e),wparam(lo),packed_p, &
                sxbd0(1,1,e),tx,targets,int(power,int64),w1(1,e,1),w3(1,e,1),w5(1,e,1), &
-               weff1(1,e,1),weff3(1,e,1),weff5(1,e,1))/=0)cycle
+               weff1(1,e,1),weff3(1,e,1),weff5(1,e,1),work) == 0) cycle
         end if
-#endif
         allocate(effective(nquad,batch,4))
         allocate(kernel(nq(level),batch,4))
         do k = 1, batch
@@ -275,9 +184,7 @@ contains
         end do
         deallocate(effective)
       end do
-#if defined(LINEPOT16_APPLE_SME) || defined(LINEPOT16_LINUX_X86)
-      if (fused .and. .not.identity) deallocate(packed_p)
-#endif
+      if (allocated(packed_p)) deallocate(packed_p)
     end do
   end subroutine
 
@@ -326,31 +233,16 @@ contains
     integer(int64), parameter :: max_coefficients = 16
     real(real64) :: sx(nquad,3,sbdnp), coeff(min(nquad,max_coefficients),3,sbdnp), lambda(nquad)
     real(real64) :: relative(nquad,3), moments(nquad,2), i5(nquad), i7(nquad), dist(nquad)
-    real(real64) :: rho, inverse_major, inverse_minor, position, local, panels(4), nan, tol
-    complex(real64) :: tinit(sbdnp,m), z, offset(nquad), inverse(nquad), q(nquad), s0, x(3), dx(3), step
-    integer(int64) :: ifconv(sbdnp,m), nc, e, i, j, k, segment, status
-#ifdef LINEPOT16_APPLE_SME
-    integer(int64), allocatable :: ssq(:,:)
-    integer(int64) :: count_ssq, first, lane, last, e2, i2
-    complex(real64) :: roots(2)
-    real(real64) :: pair1(nquad,2), pair3(nquad,2)
-    logical :: paired
-#ifdef SSQMOMENTS16_APPLE_NEON
-    complex(real64) :: pair_k(3,2)
-    real(real64) :: d(3)
-    integer(c_int) :: depth
-#endif
-#endif
+    real(real64) :: rho, inverse_major, inverse_minor, position, local, panels(4), nan, tol, d(3), r2, r
+    real(real64) :: batch1(nquad,4), batch3(nquad,4)
+    complex(real64), allocatable :: tinit(:,:)
+    complex(real64) :: roots(4), corrections(3,4), z, offset(nquad), inverse(nquad), q(nquad), s0, x(3), dx(3), step
+    integer(int64), allocatable :: ifconv(:,:), ssq(:,:)
+    integer(int64) :: nc, e, i, j, k, segment, status, count_ssq, first, lane, live
+    integer(c_int) :: done(4), declined
     integer :: level, power, direct_power
-    logical :: refine(sbdnp,m)
-#ifdef LINEPOT16_LINUX_X86
-    logical :: vector
-    integer(int64) :: count_ssq, first, lane, live, ids(2,4), edge, target
-    integer(c_int) :: mask, depth
-    complex(real64) :: roots(4), corrections(3,4)
-    real(real64) :: batch1(nquad,4), batch3(nquad,4), d(3), r2, r
-    vector=use_ssq_avx2()/=0.and.(nquad==16.or.nquad==24)
-#endif
+    logical, allocatable :: refine(:,:)
+    logical :: tuned
 
     if (m == 0 .or. sbdnp == 0 .or. nquad == 0) return
     power = 5
@@ -384,6 +276,7 @@ contains
       lambda(j) = 1/lambda(j)
     end do
 
+    allocate(tinit(sbdnp,m),ifconv(sbdnp,m),refine(sbdnp,m),ssq(2,m*sbdnp))
     ! The level decision needs every chord seed, including distant pairs.
     call line_quad_l4_screen_r64(m,tx,nquad,sbdnp,tgl,sx,tinit,refine,all_seeds=.true.)
     refine = .true.
@@ -396,17 +289,7 @@ contains
     inverse_major = 2/(rho+1/rho)
     inverse_minor = 2/(rho-1/rho)
     panels = real(nq/nquad,real64)
-#ifdef LINEPOT16_APPLE_SME
-    paired = .not.present(correction) .and. (power == 1 .or. power == 3) .and. (nquad == 16 .or. nquad == 24)
-#ifdef SSQMOMENTS16_APPLE_NEON
-    if (present(correction)) paired = nquad == 16 .or. nquad == 24
-    depth = (power-1)/2
-#endif
     count_ssq = 0
-    if (paired) allocate(ssq(2,m*sbdnp))
-#elif defined(LINEPOT16_LINUX_X86)
-    count_ssq = 0
-#endif
     do i = 1, m
       do e = 1, sbdnp
         if (ifconv(e,i) /= 1) then
@@ -426,188 +309,99 @@ contains
           exit
         end do
         if (rfc(e,i) < 4) cycle
-#ifdef LINEPOT16_APPLE_SME
-        ! Pair swaps for both Newton and the moment recurrence. Preserve slots
-        ! even when consecutive roots come from different edges.
-        if (paired) then
-          count_ssq = count_ssq + 1
-          ssq(:,count_ssq) = [e,i]
-          cycle
-        end if
-#elif defined(LINEPOT16_LINUX_X86)
-        if (vector) then
-          count_ssq = count_ssq+1
-          cycle
-        end if
-#endif
-        ! The weights amplify a root error by 1/Im(troot), and the root above
-        ! carries rounding of the coordinates' magnitude. Newton on the
-        ! barycentric interpolant of the target-relative nodes, O(nquad) a
-        ! step, leaves rounding of |edge - target| only. It converges
-        ! quadratically, so a step below 1e-8 Im(z) leaves nothing above that
-        ! rounding. From the batch root one step does; five allow a start
-        ! 30% off.
-          do j = 1, nquad
-            relative(j,:) = sxbd0(:,j,e)-tx(:,i)
-          end do
-          do k = 1, 5
-            offset = z-tgl
-            inverse = conjg(offset)/(real(offset,real64)**2+aimag(offset)**2)
-            q = lambda*inverse
-            s0 = sum(q)
-            do j = 1, 3
-              x(j) = sum(q*relative(:,j))/s0
-            end do
-            q = q*inverse
-            do j = 1, 3
-              dx(j) = sum(q*(x(j)-relative(:,j)))/s0
-            end do
-            step = sum(x*x)/(2*sum(x*dx))
-            z = z-step
-            if (abs(step) <= 1e-8_real64*abs(aimag(z))) exit
-          end do
-        if (tol > 0) then
-          if (abs(real(z,real64)) > 1 .and. abs(aimag(z)) < tol) z = real(z,real64)
-        end if
-        troot(e,i) = z
-        if (power == 0) cycle
-        ! Real exterior roots use direct weights unless the caller handles the limit.
-        if (present(correction)) direct_power = merge(1,power,aimag(z) /= 0 .or. (tol > 0 .and. abs(real(z,real64)) > 1))
-        if (direct_power == 7) then
-          call rsqrt_pow_integrals_r64(z,nquad,moments(:,1),moments(:,2),i5,status,max_power=direct_power,i7=i7)
-        else
-          call rsqrt_pow_integrals_r64(z,nquad,moments(:,1),moments(:,2),i5,status,max_power=direct_power)
-        end if
-        if (status /= 0) error stop 'linepot16_build_ssq_weights_r64: singularity swap moments failed'
-        call store_weights(e,i,z)
+        count_ssq = count_ssq+1
+        ssq(:,count_ssq) = [e,i]
       end do
     end do
-#ifdef LINEPOT16_APPLE_SME
-    do first = 1, count_ssq, 2
-      ! For an odd tail, duplicate its input for Newton and use just
-      ! the first lane for the one-root moment call.
-      last = min(first+1,count_ssq)
-      e = ssq(1,first)
-      i = ssq(2,first)
-      e2 = ssq(1,last)
-      i2 = ssq(2,last)
-      roots = [troot(e,i),troot(e2,i2)]
-      call polish_neon(nquad,tx(:,i),sxbd0(:,:,e),tx(:,i2),sxbd0(:,:,e2),tgl,lambda,roots)
-      if (tol > 0) then
-        where (abs(real(roots,real64)) > 1 .and. abs(aimag(roots)) < tol) roots = real(roots,real64)
-      end if
-      troot(e,i) = roots(1)
-      if (first < last) troot(e2,i2) = roots(2)
-#ifdef SSQMOMENTS16_APPLE_NEON
-      ! A pair containing a real-limit lane needs the per-root path below.
-      if (present(correction) .and. first < last .and. (tol == 0 .or. all(aimag(roots) /= 0))) then
-        if (remainder_neon(nquad,roots,tgl,transform_hi,transform_lo,depth,pair1,pair_k) /= 0) then
-          do lane = 1, 2
-            e = ssq(1,first+lane-1)
-            i = ssq(2,first+lane-1)
-            correction(:,e,i) = pair_k(:depth,lane)
-            w1(:,e,i) = pair1(:,lane)
-            w3(:,e,i) = nan
-            w5(:,e,i) = nan
-            weff3(:,e,i) = nan
-            weff5(:,e,i) = nan
-            if (present(w7)) w7(:,e,i) = nan
-            if (present(weff7)) weff7(:,e,i) = nan
-            do j = 1, nquad
-              d = sxbd0(:,j,e)-tx(:,i)
-              weff1(j,e,i) = pair1(j,lane)/sqrt(sum(d*d))
-            end do
-          end do
-          cycle
-        end if
-      end if
-#endif
-      if (first < last .and. .not.present(correction)) then
-        call rsqrt_pow_integrals_two_r64(roots,nquad,pair1,pair3,status)
-        if (status /= 0) error stop 'linepot16_build_ssq_weights_r64: paired moments failed'
-        do lane = 1, 2
-          moments(:,1) = pair1(:,lane)
-          moments(:,2) = pair3(:,lane)
-          call store_weights(ssq(1,first+lane-1),ssq(2,first+lane-1),roots(lane))
-        end do
-      else
-        ! Odd tail or a pair outside the NEON domain.
-        do lane = 1, last-first+1
-          z = roots(lane)
-          if (present(correction)) direct_power = merge(1,power,aimag(z) /= 0 .or. (tol > 0 .and. abs(real(z,real64)) > 1))
-          call rsqrt_pow_integrals_r64(z,nquad,moments(:,1),moments(:,2),i5,status,max_power=direct_power,i7=i7)
-          if (status /= 0) error stop 'linepot16_build_ssq_weights_r64: single moments failed'
-          call store_weights(ssq(1,first+lane-1),ssq(2,first+lane-1),z)
-        end do
-      end if
-    end do
-#elif defined(LINEPOT16_LINUX_X86)
-    ! Scan the existing level flags in target and edge order. Only four
-    ! indices need storage. Repeat the last valid pair for a short tail.
-    edge = 0
-    target = 1
-    depth = merge((power-1)/2,0,present(correction))
+
+    ! The swap, for up to four pairs at once, whatever their edges.
     do first = 1, count_ssq, 4
       live = min(4_int64,count_ssq-first+1)
-      do lane = 1, 4
-        if (lane <= live) then
-          do
-            edge = edge+1
-            if (edge > sbdnp) then
-              edge = 1
-              target = target+1
-            end if
-            if (rfc(edge,target) == 4) exit
-          end do
-        end if
-        ids(:,lane) = [edge,target]
-        roots(lane) = troot(edge,target)
-      end do
-      call polish_avx2(nquad,tx,sxbd0,ids,tgl,lambda,roots)
-      if (tol > 0) then
-        where (abs(real(roots,real64)) > 1 .and. abs(aimag(roots)) < tol) roots = real(roots,real64)
-      end if
-      mask = 0
-#ifdef SSQMOMENTS16_LINUX_X86
-      if (present(correction) .or. power == 3) &
-        mask = single_four(nquad,roots,tgl,transform_hi,transform_lo,depth,batch1,batch3,corrections)
-#endif
       do lane = 1, live
-        e = ids(1,lane)
-        i = ids(2,lane)
+        roots(lane) = troot(ssq(1,first+lane-1),ssq(2,first+lane-1))
+      end do
+      ! The weights amplify a root error by 1/Im(troot), and the root above
+      ! carries rounding of the coordinates' magnitude. Newton on the
+      ! barycentric interpolant of the target-relative nodes, O(nquad) a
+      ! step, leaves rounding of |edge - target| only. It converges
+      ! quadratically, so a step below 1e-8 Im(z) leaves nothing above that
+      ! rounding. From the batch root one step does; five allow a start
+      ! 30% off.
+      tuned = polish_roots(nquad,live,tx,sxbd0,ssq(1,first),tgl,lambda,roots) == 0
+      do lane = 1, merge(0_int64,live,tuned)
+        e = ssq(1,first+lane-1)
+        i = ssq(2,first+lane-1)
+        z = roots(lane)
+        do j = 1, nquad
+          relative(j,:) = sxbd0(:,j,e)-tx(:,i)
+        end do
+        do k = 1, 5
+          offset = z-tgl
+          inverse = conjg(offset)/(real(offset,real64)**2+aimag(offset)**2)
+          q = lambda*inverse
+          s0 = sum(q)
+          do j = 1, 3
+            x(j) = sum(q*relative(:,j))/s0
+          end do
+          q = q*inverse
+          do j = 1, 3
+            dx(j) = sum(q*(x(j)-relative(:,j)))/s0
+          end do
+          step = sum(x*x)/(2*sum(x*dx))
+          z = z-step
+          if (abs(step) <= 1e-8_real64*abs(aimag(z))) exit
+        end do
+        roots(lane) = z
+      end do
+      if (tol > 0) then
+        where (abs(real(roots(:live),real64)) > 1 .and. abs(aimag(roots(:live))) < tol) &
+            roots(:live) = real(roots(:live),real64)
+      end if
+
+      ! The weights of the whole group from its moments. The kernel leaves out
+      ! roots outside its domain, real ones among them.
+      done = 0
+      if (tuned .and. present(correction)) then
+        declined = single_weights(nquad,live,roots,tgl,transform_hi,transform_lo,int(power,c_int),batch1,batch3, &
+             done,corrections)
+      else if (tuned .and. (power == 1 .or. power == 3)) then
+        declined = single_weights(nquad,live,roots,tgl,transform_hi,transform_lo,int(power,c_int),batch1,batch3,done)
+      end if
+      do lane = 1, live
+        e = ssq(1,first+lane-1)
+        i = ssq(2,first+lane-1)
         z = roots(lane)
         troot(e,i) = z
         if (power == 0) cycle
-        if (.not.btest(mask,int(lane-1))) then
-          ! Exterior roots and exceptional seeds keep their own precision and real-limit rule.
+        if (done(lane) /= 1) then
+          ! Real exterior roots use direct weights unless the caller handles the limit.
           if (present(correction)) direct_power = merge(1,power,aimag(z) /= 0 .or. (tol > 0 .and. abs(real(z,real64)) > 1))
           call rsqrt_pow_integrals_r64(z,nquad,moments(:,1),moments(:,2),i5,status,max_power=direct_power,i7=i7)
-          if (status /= 0) error stop 'linepot16_build_ssq_weights_r64: single moments failed'
+          if (status /= 0) error stop 'linepot16_build_ssq_weights_r64: singularity swap moments failed'
           call store_weights(e,i,z)
           cycle
         end if
         w1(:,e,i) = batch1(:,lane)
-        if (present(correction)) then
-          correction(:,e,i) = corrections(:depth,lane)
-          w3(:,e,i) = nan
-          weff3(:,e,i) = nan
-        else
-          w3(:,e,i) = batch3(:,lane)
-        end if
+        w3(:,e,i) = nan
+        weff3(:,e,i) = nan
         w5(:,e,i) = nan
         weff5(:,e,i) = nan
         if (present(w7)) w7(:,e,i) = nan
         if (present(weff7)) weff7(:,e,i) = nan
+        if (present(correction)) then
+          correction(:,e,i) = corrections(:(power-1)/2,lane)
+        else if (power == 3) then
+          w3(:,e,i) = batch3(:,lane)
+        end if
         do j = 1, nquad
           d = sxbd0(:,j,e)-tx(:,i)
           r2 = sum(d*d)
           r = sqrt(r2)
-          weff1(j,e,i) = batch1(j,lane)/r
-          if (.not.present(correction)) weff3(j,e,i) = batch3(j,lane)/(r*r2)
+          weff1(j,e,i) = w1(j,e,i)/r
+          if (power == 3 .and. .not. present(correction)) weff3(j,e,i) = w3(j,e,i)/(r*r2)
         end do
       end do
     end do
-#endif
   contains
     ! Apply the same compensated GL transform and distance scaling to each
     ! result, regardless of how its moments were computed.
@@ -618,7 +412,7 @@ contains
       real(real64) :: d(3), r, r2
       if (direct_power == 1) moments(:,2) = 0
       call rsqrt_pow_integrals_apply_gl_transform_r64(nquad,transform_hi,transform_lo,moments)
-      dist = abs(tgl-z)
+      dist = sqrt((tgl-real(z,real64))**2+aimag(z)**2)
       w1(:,e,i) = moments(:,1)*dist
       if (present(correction) .and. direct_power == 1 .and. aimag(z) /= 0) then
         call rsqrt_pow_remainder_moments_r64(z,nquad,tgl,w1(:,e,i),correction(:,e,i),status)
@@ -636,18 +430,13 @@ contains
         w5(:,e,i) = moments(:,1)*dist**5
         if (direct_power == 7) w7(:,e,i) = moments(:,2)*dist**7
       end if
-#ifdef LINEPOT16_LINUX_X86
-      if(vector)then
-        if(present(w7).and.present(weff7))then
-          call ssq_scale_avx2(nquad,tx(:,i),sxbd0(:,:,e),w1(:,e,i),w3(:,e,i),w5(:,e,i), &
-               weff1(:,e,i),weff3(:,e,i),weff5(:,e,i),w7(:,e,i),weff7(:,e,i))
-        else
-          call ssq_scale_avx2(nquad,tx(:,i),sxbd0(:,:,e),w1(:,e,i),w3(:,e,i),w5(:,e,i), &
-               weff1(:,e,i),weff3(:,e,i),weff5(:,e,i))
-        end if
-        return
+      if (tuned .and. present(w7) .and. present(weff7)) then
+        if (ssq_scale(nquad,tx(:,i),sxbd0(:,:,e),w1(:,e,i),w3(:,e,i),w5(:,e,i), &
+             weff1(:,e,i),weff3(:,e,i),weff5(:,e,i),w7(:,e,i),weff7(:,e,i)) == 0) return
+      else if (tuned) then
+        if (ssq_scale(nquad,tx(:,i),sxbd0(:,:,e),w1(:,e,i),w3(:,e,i),w5(:,e,i), &
+             weff1(:,e,i),weff3(:,e,i),weff5(:,e,i)) == 0) return
       end if
-#endif
       do j = 1, nquad
         d = sxbd0(:,j,e)-tx(:,i)
         r2 = sum(d*d)
@@ -657,6 +446,280 @@ contains
         weff5(j,e,i) = w5(j,e,i)/(r*r2*r2)
         if (present(w7) .and. present(weff7)) weff7(j,e,i) = w7(j,e,i)/(r*r2*r2*r2)
       end do
+    end subroutine
+  end subroutine
+
+  subroutine linepot8_line3weights_uniform_refinement_r64(m,tx,nquad,sbdnp,rfc,nq,sxbd,wparam,p, &
+       weff1,weff3,weff5,max_power)
+    ! linepot16_line3weights_uniform_refinement_r64 for the levels nq of 8-node
+    ! panels, without the weights w before the division by the distance. The pairs
+    ! with rfc = 0 to 3 get weff1 and, for max_power = 3 and 5, weff3 and weff5.
+    integer(int64), intent(in) :: m,nquad,sbdnp,rfc(sbdnp,m),nq(4)
+    real(real64), intent(in) :: tx(3,m),sxbd(3,sum(nq),sbdnp),wparam(sum(nq)),p(sum(nq),nquad)
+    real(real64), intent(inout) :: weff1(nquad,sbdnp,m),weff3(nquad,sbdnp,m),weff5(nquad,sbdnp,m)
+    integer, intent(in) :: max_power
+    integer(int64), parameter :: batch=256
+    real(real64) :: kernel(maxval(nq)),r2(maxval(nq))
+    integer(int64) :: e,i,first,lo,hi,n
+
+    if (nquad/=8) error stop 'linepot8_line3weights_uniform_refinement_r64: nquad must be 8'
+    if (m<1 .or. sbdnp<1) return
+    do first=1,m,batch
+      if (line3_uniform_gl8(min(batch,m-first+1),tx(1,first),sbdnp,rfc(1,first),nq,sxbd,wparam,p,(max_power-1_int64)/2, &
+           weff1(1,1,first),weff3(1,1,first),weff5(1,1,first))/=0) exit
+    end do
+    do i=first,m
+      do e=1,sbdnp
+        if (rfc(e,i)>3) cycle
+        n=nq(rfc(e,i)+1)
+        lo=sum(nq(:rfc(e,i)))+1
+        hi=lo+n-1
+        r2(:n)=(sxbd(1,lo:hi,e)-tx(1,i))**2+(sxbd(2,lo:hi,e)-tx(2,i))**2+(sxbd(3,lo:hi,e)-tx(3,i))**2
+        kernel(:n)=wparam(lo:hi)/sqrt(r2(:n))
+        weff1(:,e,i)=matmul(kernel(:n),p(lo:hi,:))
+        if (max_power>1) weff3(:,e,i)=matmul(kernel(:n)/r2(:n),p(lo:hi,:))
+        if (max_power>3) weff5(:,e,i)=matmul(kernel(:n)/r2(:n)**2,p(lo:hi,:))
+      end do
+    end do
+  end subroutine
+
+  subroutine linepot8_build_ssq_weights_r64(m,tx,nquad,sbdnp,nq,sxbd0,tgl,legmat,transform_hi,transform_lo, &
+       rfc,troot,w1,weff1,max_power,correction)
+    ! linepot16_build_ssq_weights_r64 for the levels nq of 8-node panels. Order 8
+    ! does not use transform_lo and has no weights of 1/R**3 and up. rfc = 0 to 3 is
+    ! the coarsest level whose Bernstein ellipses rho exclude the root, where
+    ! the Gauss rule's error is rho**(-16), about 1e-11. A root inside those of
+    ! all levels takes the singularity swap, rfc = 4: weff1 are then the weights
+    ! of 1/R, w1 those of 1/|t-troot| and correction(j,e,i) the remainders
+    ! K_(2j+1) for max_power = 3 and 5. correction is zero elsewhere, and the
+    ! weights are left to linepot8_line3weights_uniform_refinement_r64. troot has
+    ! Im > 0. A root that does not converge gives rfc = 3 and a NaN troot.
+    integer(int64), intent(in) :: m,nquad,sbdnp,nq(4)
+    real(real64), intent(in) :: tx(3,m),sxbd0(3,nquad,sbdnp),tgl(nquad),legmat(nquad,nquad)
+    real(real64), intent(in) :: transform_hi(nquad,nquad),transform_lo(nquad,nquad)
+    integer(int64), intent(out) :: rfc(sbdnp,m)
+    complex(real64), intent(out) :: troot(sbdnp,m)
+    real(real64), intent(inout) :: w1(nquad,sbdnp,m),weff1(nquad,sbdnp,m)
+    integer, intent(in) :: max_power
+    complex(real64), intent(out) :: correction((max_power-1)/2,sbdnp,m)
+    ! The FP64 moments of order 8 need rho < 5.
+    real(real64), parameter :: rho=4.9_real64
+    real(real64) :: coeff(8,3,sbdnp)
+    integer(int64), allocatable :: ifconv(:,:)
+    integer(int64) :: e,powers
+    integer :: k,n
+    real(real64) :: r2(8),wr(8,1),l1(8,1),panels,local
+    complex(real64) :: k3(1),k5(1)
+    integer(int64) :: i
+    integer :: j
+
+    if (nquad/=8) error stop 'linepot8_build_ssq_weights_r64: nquad must be 8'
+    if (max_power/=1 .and. max_power/=3 .and. max_power/=5) &
+        error stop 'linepot8_build_ssq_weights_r64: max_power must be 1, 3 or 5'
+    if (m<1 .or. sbdnp<1) return
+    allocate(ifconv(sbdnp,m))
+    powers=(max_power-1)/2
+    coeff=0
+    do e=1,sbdnp
+      do k=1,3
+        do n=1,8
+          coeff(:,k,e)=coeff(:,k,e)+legmat(:,n)*sxbd0(k,n,e)
+        end do
+      end do
+    end do
+    call line_quad_l4_refine_r64(m,tx,sbdnp,coeff,troot,ifconv)
+    if (ssq_gl8(m,tx,sxbd0,sbdnp,nq,rho,tgl,transform_hi,ifconv,rfc,troot,weff1,powers,correction,w1)==0) return
+    correction=0
+    do i=1,m
+      do e=1,sbdnp
+        if (ifconv(e,i)/=1) then
+          rfc(e,i)=3
+          troot(e,i)=ieee_value(0._real64,ieee_quiet_nan)
+          cycle
+        end if
+        rfc(e,i)=4
+        do j=4,1,-1
+          ! The root in the coordinates of the panel nearest to it.
+          panels=real(nq(j)/8,real64)
+          local=abs(real(troot(e,i),real64))+1
+          local=panels*local-2*min(aint(local*panels/2),panels-1)-1
+          if ((2*local/(rho+1/rho))**2+(2*panels*aimag(troot(e,i))/(rho-1/rho))**2>=1) rfc(e,i)=j-1
+        end do
+        if (rfc(e,i)<4) cycle
+        do j=1,8
+          r2(j)=sum((sxbd0(:,j,e)-tx(:,i))**2)
+        end do
+        call rsqrt_pow_remainder_moments_r64(1_int64,troot(e:e,i),tgl,transform_hi,wr,k3,k5,l1)
+        w1(:,e,i)=l1(:,1)
+        weff1(:,e,i)=wr(:,1)/sqrt(r2)
+        if (powers>0) correction(1,e,i)=k3(1)
+        if (powers>1) correction(2,e,i)=k5(1)
+      end do
+    end do
+  end subroutine
+
+  subroutine linepot4_build_ssq_weights_r64(m,tx,sbdnp,sxbd0,legmat,tol,nquad,tgl,wgl,transform_hi,transform_lo, &
+      rfc,troot,w1,w3,w5,correction,nq)
+    ! linepot16_build_ssq_weights_r64 for one panel per edge. sxbd0 holds the
+    ! edges at their 4 Gauss nodes and legmat the transform to Legendre
+    ! coefficients: the cubic edge gives the roots troot, to tol. The weights
+    ! are at the nquad = 4 or 5 Gauss nodes tgl of the same edges.
+    ! A root outside the Bernstein ellipse rho leaves the plain Gauss rule,
+    ! rfc = 0, with w1 = w3 = w5 = wgl. A root inside takes the singularity
+    ! swap, rfc = 4: w1 are the weights of 1/R, before the division by R as
+    ! wgl, correction(k,e,i) the remainder K_(2k+1), and w3 and w5 are left
+    ! alone; correction is zero elsewhere. A root that does not converge gives
+    ! rfc = 3, a NaN troot and the Gauss rule.
+    ! nq adds the uniform levels of
+    ! linepot16_build_ssq_weights_r64: rfc = 0..3 is the coarsest one, nq/nq(1)
+    ! equal panels of nq(1) nodes, whose Bernstein ellipses exclude the root,
+    ! for errors of 1e-7 in 1/R; nq(l) = 0 skips level l-1. The test takes the root of
+    ! the linear part of the edge, which needs no iteration, and
+    ! rho = exp((9+d)/nq(1)+p b) on p panels, b the size of the quadratic and
+    ! cubic Legendre coefficients over the linear one: the two roots differ by
+    ! about b. d = size(correction,1): 1/R^3 and 1/R^5 lose more. A pair whose root
+    ! does not converge gets the finest level. Only the
+    ! pairs with rfc = 4 get a root and weights here. With nq they come first
+    ! in troot, w1 and correction, one after the other: edge by edge, each
+    ! edge's targets in order. solidangle16 and quatapprox16's order-4
+    ! kernels take them so, and the former has the sums of the others.
+    integer(int64), intent(in) :: m,sbdnp,nquad
+    real(real64), intent(in) :: tx(3,m),sxbd0(3,4,sbdnp),legmat(4,4),tol
+    real(real64), intent(in) :: tgl(nquad),wgl(nquad),transform_hi(nquad,nquad),transform_lo(nquad,nquad)
+    integer(int64), intent(out) :: rfc(sbdnp,m)
+    complex(real64), intent(out) :: troot(sbdnp,m)
+    real(real64), intent(inout) :: w1(nquad,sbdnp,m),w3(nquad,sbdnp,m),w5(nquad,sbdnp,m)
+    complex(real64), intent(inout), contiguous :: correction(:,:,:)
+    integer(int64), intent(in), optional :: nq(4)
+    real(real64), parameter :: rho=exp(2.25_real64), major=2/(rho+1/rho), minor=2/(rho-1/rho)
+    integer(int64), parameter :: chunk=64
+    real(real64) :: coeff(4,3,sbdnp),chunk_w1(nquad,chunk)
+    complex(real64) :: roots(chunk),chunk_c(size(correction,1),chunk)
+    integer(int64) :: ids(2,chunk),depth,swaps,used,e,i,j,k
+
+    if (m<1 .or. sbdnp<1) return
+    depth=size(correction,1,int64)
+    do e=1,sbdnp
+      do k=1,3
+        do i=1,4
+          coeff(i,k,e)=legmat(i,1)*sxbd0(k,1,e)+legmat(i,2)*sxbd0(k,2,e)+legmat(i,3)*sxbd0(k,3,e)+legmat(i,4)*sxbd0(k,4,e)
+        end do
+      end do
+    end do
+    if (present(nq)) then
+      call uniform_levels(troot,w1,correction)
+      return
+    end if
+    call line_quad_l4_refine_r64(m,tx,sbdnp,coeff,tol,troot,rfc)
+    ! Most calls swap every pair, and then the weights go where they belong.
+    swaps=0
+    do i=1,m
+      do e=1,sbdnp
+        swaps=swaps+merge(1_int64,0_int64,rfc(e,i)==1.and. &
+              (major*real(troot(e,i),real64))**2+(minor*aimag(troot(e,i)))**2<1)
+      end do
+    end do
+    if (swaps==m*sbdnp) then
+      rfc=4
+      call swap_weights(swaps,troot,w1,correction)
+      return
+    end if
+    do i=1,m
+      do e=1,sbdnp
+        if (rfc(e,i)/=1) then
+          rfc(e,i)=3
+          troot(e,i)=ieee_value(0._real64,ieee_quiet_nan)
+        else if ((major*real(troot(e,i),real64))**2+(minor*aimag(troot(e,i)))**2<1) then
+          rfc(e,i)=4
+        else
+          rfc(e,i)=0
+        end if
+      end do
+    end do
+
+    used=0
+    do i=1,m
+      do e=1,sbdnp
+        if (rfc(e,i)/=4) then
+          w1(:,e,i)=wgl
+          w3(:,e,i)=wgl
+          w5(:,e,i)=wgl
+          correction(:,e,i)=0
+          cycle
+        end if
+        used=used+1
+        swaps=swaps-1
+        ids(:,used)=[e,i]
+        roots(used)=troot(e,i)
+        if (used<chunk .and. swaps>0) cycle
+        call swap_weights(used,roots,chunk_w1,chunk_c)
+        do j=1,used
+          w1(:,ids(1,j),ids(2,j))=chunk_w1(:,j)
+          correction(:,ids(1,j),ids(2,j))=chunk_c(:,j)
+        end do
+        used=0
+      end do
+    end do
+  contains
+    ! The weights and remainders of n roots, one after the other in memory.
+    subroutine swap_weights(n,z,w,c)
+      integer(int64), intent(in) :: n
+      complex(real64), intent(in) :: z(n)
+      real(real64), intent(inout) :: w(nquad,n)
+      complex(real64), intent(inout) :: c(depth,n)
+      call rsqrt_pow_remainder_moments_r64(nquad,n,z,tgl,transform_hi,transform_lo,depth,w,c)
+    end subroutine
+
+    ! The levels of every pair, and the swap weights of those with rfc = 4.
+    subroutine uniform_levels(roots4,weights4,correction4)
+      complex(real64), intent(out) :: roots4(1,m*sbdnp)
+      real(real64), intent(out) :: weights4(nquad,m*sbdnp)
+      complex(real64), intent(out) :: correction4(depth,m*sbdnp)
+      real(real64) :: xs(3,m,sbdnp),size2,bend,rho,panels,local,offset(3),b2,ellipse
+      integer(int64) :: count(sbdnp),list(m,sbdnp),converged(1,m),l
+      logical :: done
+
+      done=all(nq==nq(1)*[1,2,3,4])
+      if (done) done=levels_gl4(m,sbdnp,tx,coeff,exp((9+depth)/real(nq(1),real64)),rfc,count,list,xs)==0
+      do e=1,merge(0_int64,sbdnp,done)
+        size2=sum(coeff(2,:,e)**2)
+        bend=sqrt((sum(coeff(3,:,e)**2)+sum(coeff(4,:,e)**2))/size2)
+        count(e)=0
+        do i=1,m
+          offset=tx(:,i)-coeff(1,:,e)
+          rfc(e,i)=4
+          do l=4,1,-1
+            if (nq(l)==0) cycle
+            panels=real(nq(l)/nq(1),real64)
+            rho=exp((9+depth)/real(nq(1),real64)+panels*bend)
+            ! The root a+-ib, in the coordinates of the panel nearest to it.
+            local=abs(dot_product(offset,coeff(2,:,e)))/size2
+            b2=sum(offset**2)/size2-local**2
+            local=panels*(local+1)-2*min(aint((local+1)*(panels/2)),panels-1)-1
+            ellipse=(2/(rho+1/rho)*local)**2+(2*panels/(rho-1/rho))**2*b2
+            if (ellipse>=1) rfc(e,i)=l-1
+          end do
+          if (rfc(e,i)<4) cycle
+          count(e)=count(e)+1
+          list(count(e),e)=i-1
+          xs(:,count(e),e)=tx(:,i)
+        end do
+      end do
+      used=0
+      do e=1,sbdnp
+        if (count(e)==0) cycle
+        call line_quad_l4_refine_r64(count(e),xs(:,:,e),1_int64,coeff(:,:,e:e),tol,roots4(:,used+1:used+count(e)),converged)
+        k=used
+        do j=1,count(e)
+          k=k+1
+          roots4(1,k)=roots4(1,used+j)
+          if (converged(1,j)==1) cycle
+          rfc(e,list(j,e)+1)=maxloc(nq,1)-1
+          k=k-1
+        end do
+        used=k
+      end do
+      if (used>0) call swap_weights(used,roots4,weights4,correction4)
     end subroutine
   end subroutine
 end module

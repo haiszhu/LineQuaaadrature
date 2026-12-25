@@ -1,36 +1,49 @@
-module linepot16_lap3d_edge_weights_mod
+! Nodal weights of an edge for the integrals of a smooth f times the derivatives of 1/R, with r = y(t)-x and R = |r|. The
+! derivatives of the layer potentials need, component by component,
+!
+!     int f r/R^3 dt ,   int f (3 r r^T/R^5 - I/R^3) dt ,
+!
+! and the Stokes layers also int f r r^T/R^3, int f r (r.a)/R^3 and int f r r^T (r.a)/R^5, a the target's normal. The
+! steps, for every order:
+!   1. Nodal      weff_3 and weff_5 of line3_weights.f90 times the components of r at the nodes. Near a target the edge
+!                 has weights of 1/R only (rfc = 4), and they stand in for the higher powers.
+!   2. Remainder  What those miss there comes from the root z of R^2 = 0 beside the edge. The numerator, r and its
+!                 tangent are interpolated to z from the nodes, and line3_weights.f90's correction holds the integrals
+!                 of (t-conj(z))/|t-z|^3 and, for 1/R^5, of (t-conj(z))/|t-z|^5 that go with them.
+! Order 16 has its versions here, with the solid angle's derivatives from the same edges. Order 8's are the vector C of
+! portable/edge_weights8.c, on every platform. An order's own arguments pick its version.
+module linepot_lap3d_edge_weights_mod
   use, intrinsic :: iso_fortran_env, only: int64, r64 => real64
-  use, intrinsic :: iso_c_binding, only: c_int, c_int64_t, c_double
+  use, intrinsic :: iso_c_binding, only: c_int
+  use linepot16_kernels_mod, only: linepot16_line_nodal_r64
+  use linepot8_kernels_mod, only: linepot8_lap3ddlpn_edge_weights_r64, &
+       linepot_lap3ddlpnn_edge_weights_r64 => linepot8_lap3ddlpnn_edge_weights_r64, &
+       linepot_sto3ddlp_edge_weights_r64 => linepot8_sto3ddlp_edge_weights_r64, &
+       linepot_sto3dslpn_edge_weights_r64 => linepot8_sto3dslpn_edge_weights_r64, &
+       linepot_sto3ddlpn_edge_weights_r64 => linepot8_sto3ddlpn_edge_weights_r64
   implicit none
   private
-  public :: linepot16_lap3ddlpn_edge_weights_r64
-  public :: linepot16_lap3ddlp_line_weights_r64
+  public :: linepot_lap3ddlpn_edge_weights_r64, linepot_lap3ddlpnn_edge_weights_r64, linepot_lap3ddlp_line_weights_r64
+  public :: linepot8_lap3ddlpn_edge_weights_r64  ! for a caller with flat arrays, which the shared name cannot match
+  public :: linepot_sto3ddlp_edge_weights_r64, linepot_sto3dslpn_edge_weights_r64, linepot_sto3ddlpn_edge_weights_r64
 
   integer(int64), parameter :: gl=16
   integer, parameter :: hrow(6)=[1,1,1,2,2,3], hcol(6)=[1,2,3,2,3,3]
 
-  interface
-    integer(c_int) function linepot16_line_nodal_r64(tx,y,d,rot,alpha,order,swap,w1,w3,w5,ld,w,grad,hess) &
-        bind(C,name='linepot16_line_nodal_r64')
-      import :: c_int, c_int64_t, c_double
-      real(c_double), intent(in) :: tx(3),y(3,16),d(3,16),rot(3,3),w1(16),w3(16),w5(16)
-      real(c_double), value :: alpha
-      integer(c_int), value :: order,swap
-      integer(c_int64_t), value :: ld
-      real(c_double), intent(inout) :: w(*),grad(3),hess(6)
-    end function
+  interface linepot_lap3ddlpn_edge_weights_r64
+    procedure linepot16_lap3ddlpn_edge_weights_r64, linepot8_lap3ddlpn_edge_weights_r64
   end interface
 
 contains
 
   ! Weights for the derivatives of the DLP line integral of R/|r|, where R is
-  ! a harmonic polynomial in the target (qa16_lap3ddlp_line_derivatives_r64).
+  ! a harmonic polynomial in the target (qa_lap3ddlp_line_derivatives_r64).
   ! order=1 gives columns 1/|r| and its gradient, order=2 also the Hessian.
   ! r is in the local frame. swap marks the edges whose w1 integrates every
   ! power, as in linepot16_lap3ddlpn_edge_weights_r64. Their remainders use
   ! the same affine divisions, one power lower for each order. With order=2,
   ! swap must include the real roots beyond an endpoint.
-  subroutine linepot16_lap3ddlp_line_weights_r64(m,order,tx,edge,local_deriv,rot,alpha,t,lambda,swap,root,correction, &
+  subroutine linepot_lap3ddlp_line_weights_r64(m,order,tx,edge,local_deriv,rot,alpha,t,lambda,swap,root,correction, &
                                                  w1,w3,w5,w,gradomega,hessomega,info)
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     integer(int64), intent(in) :: m
@@ -144,7 +157,7 @@ contains
       complex(r64) :: w(3)
       w=[u(2)*v(3)-u(3)*v(2),u(3)*v(1)-u(1)*v(3),u(1)*v(2)-u(2)*v(1)]
     end function wedge
-  end subroutine linepot16_lap3ddlp_line_weights_r64
+  end subroutine linepot_lap3ddlp_line_weights_r64
 
   ! Exterior root a, taken as real. Expand about a in y=(t-a)/delta and integrate
   ! the terms that remain above 1/|t-a| after one or two divisions by (t-a)^2.
@@ -333,7 +346,7 @@ contains
         hz=sum(ell*h)*alpha**2
         hp=sum(de*(h-h(anchor)))*alpha**2
 
-        ! Restore r(z).r(z)=0 before forming products.
+        ! Restore r(z).r(z)=0 before forming products, as in rrq16_close.cu.
         a=real(rz,r64)
         b=aimag(rz)
         bb=sum(b*b)
@@ -383,4 +396,4 @@ contains
     end do
   end subroutine linepot16_lap3ddlpn_edge_weights_r64
 
-end module linepot16_lap3d_edge_weights_mod
+end module linepot_lap3d_edge_weights_mod

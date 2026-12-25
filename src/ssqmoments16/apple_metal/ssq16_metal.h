@@ -22,7 +22,7 @@ int ssq16_metal_create(ssq16_metal_kernels **kernels, id<MTLDevice> device);
 /* Finish outstanding uses before destroying the kernels. NULL is accepted. */
 int ssq16_metal_destroy(ssq16_metal_kernels *kernels);
 
-/* The 1/R and 1/R^3 swap weights of linepot16_build_ssq_weights_r64 for the
+/* The 1/R and 1/R^3 swap weights of linepot_build_ssq_weights_r64 for the
  * level-4 target-edge pairs of triangular patches of one edge order (16 or
  * 24), one threadgroup per patch. Device arrays in Fortran order.
  * offsets(patches+1) is int, a zero-based nondecreasing prefix sum of target
@@ -53,7 +53,7 @@ int ssq16_metal_weights_r64(const ssq16_metal_kernels *kernels, int patches, int
                             id<MTLBuffer> levels, id<MTLBuffer> roots, const double *gl, const double *leg,
                             id<MTLBuffer> w1, id<MTLBuffer> w3, id<MTLBuffer> info, id<MTLCommandBuffer> commands);
 
-/* The same in FP32, after ssq16_cuda_weights_r32 (src/linux_cuda/fp32.md),
+/* The same in FP32, after ssq16_cuda_weights_r32,
  * with its argument list. roots(2,3,pairs) is complex float, as
  * rf16_metal_roots_ssq_r32 returns it; gl(order) and leg(order,order) are
  * device arrays of float here, each entry of the canonical rule rounded once,

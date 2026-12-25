@@ -1,4 +1,4 @@
-// Order 8: the moments of one edge root, for device code. The CPU has them in single_root_moments8.f90.
+// Order 8: the moments of one edge root, for device code. The CPU has them in single_root_moments.f90.
 #pragma once
 #include "../../rootfinder16/linux_cuda/rootfinder8.cuh"
 

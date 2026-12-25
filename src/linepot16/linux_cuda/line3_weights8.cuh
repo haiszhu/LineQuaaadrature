@@ -1,5 +1,5 @@
 // Order 8: singularity swap weights on the three edges of a patch, for device code. The
-// CPU has them in line3_weights8.f90.
+// CPU has them in line3_weights.f90.
 #pragma once
 #include "../../ssqmoments16/linux_cuda/single_root_moments8.cuh"
 

@@ -1,6 +1,6 @@
 // Uniform-refinement line weights of triangular patches in FP32, one source
 // patch per threadgroup, after src/linux_cuda/uniform_fp32.cu
-// (linepot16_cuda_uniform_r32, src/linux_cuda/fp32.md). A target-edge pair at
+// (linepot16_cuda_uniform_r32). A target-edge pair at
 // level 0-3 is one job: with the level's refined nodes s_k, weights wt_k and
 // the transposed interpolation table pt(:,k),
 //   w1(j) = r_j sum_k pt(j,k) wt_k / |s_k - x|,

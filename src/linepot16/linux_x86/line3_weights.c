@@ -140,18 +140,19 @@ static void uniform_weights(int n, int nref, int64_t batch, int64_t stride,
     }
 }
 
-int linepot16_try_uniform_avx2(int64_t n, int64_t nref, int64_t batch, int64_t stride,
-                               const double *sx, const double *wparam, const double *packed_p, const double *sx0,
-                               const double *tx, const int64_t *ids, int64_t max_power,
-                               double *w1, double *w3, double *w5,
-                               double *effective1, double *effective3, double *effective5,
-                               double *w7, double *effective7)
+int linepot16_uniform_r64(int64_t n, int64_t nref, int64_t batch, int64_t stride,
+                          const double *sx, const double *wparam, const double *packed_p, const double *sx0,
+                          const double *tx, const int64_t *ids, int64_t max_power,
+                          double *w1, double *w3, double *w5,
+                          double *effective1, double *effective3, double *effective5, double *work,
+                          double *w7, double *effective7)
 {
-    if (max_power > 7 || (max_power == 7 && (!w7 || !effective7))) return 0;
-    if ((n != 16 && n != 24) || nref > max_refined_nodes) return 0;
+    (void)work;
+    if (max_power > 7 || (max_power == 7 && (!w7 || !effective7))) return 1;
+    if ((n != 16 && n != 24) || nref > max_refined_nodes) return 1;
     const char *backend = getenv("LP16_LAPLACE_BACKEND");
     if (!backend || strcmp(backend, "avx2") != 0
-        || !__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) return 0;
+        || !__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) return 1;
 
     double *weights[] = {w1, w3, w5, w7};
     double *effective[] = {effective1, effective3, effective5, effective7};
@@ -161,5 +162,5 @@ int linepot16_try_uniform_avx2(int64_t n, int64_t nref, int64_t batch, int64_t s
         identity_weights(n, batch, stride, sx0, wparam, tx, ids, powers, weights, effective);
     else
         uniform_weights(n, nref, batch, stride, sx, packed_p, sx0, tx, ids, powers, weights, effective);
-    return 1;
+    return 0;
 }

@@ -1,5 +1,5 @@
 // Order 8: tensor weights at the edge nodes of a patch, for device code. The CPU has them
-// in edge_weights8.f90.
+// in lap3d_edge_weights.f90.
 #pragma once
 #include "line3_weights8.cuh"
 

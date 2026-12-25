@@ -28,10 +28,9 @@ static inline complex_pair divide(complex_pair z, divisor d)
 }
 
 // Each lane carries a target and its own edge. Reduce in GL node order.
-// The caller selects GL16 or GL24 and supplies both initial roots.
-void linepot16_polish_neon(int64_t n, const double *tx0, const double *sx0,
-                           const double *tx1, const double *sx1, const double *gl,
-                           const double *lambda, double complex z[2])
+static void polish_two(int64_t n, const double *tx0, const double *sx0,
+                       const double *tx1, const double *sx1, const double *gl,
+                       const double *lambda, double complex z[2])
 {
     vec relative[24][3];
     for (int k = 0; k < n; ++k)
@@ -87,4 +86,29 @@ void linepot16_polish_neon(int64_t n, const double *tx0, const double *sx0,
     }
     z[0] = CMPLX(zr[0], zi[0]);
     z[1] = CMPLX(zr[1], zi[1]);
+}
+
+// Two roots at a time. A last one alone fills both lanes.
+int linepot16_polish_r64(int64_t n, int64_t count, const double *tx, const double *sx, const int64_t (*ids)[2],
+                         const double *gl, const double *lambda, double complex *z)
+{
+    if (n != 16 && n != 24) return 1;
+    for (int64_t j = 0; j < count; j += 2) {
+        const int64_t k = j+1 < count ? j+1 : j;
+        double complex pair[2] = {z[j], z[k]};
+        polish_two(n, tx+3*(ids[j][1]-1), sx+3*n*(ids[j][0]-1), tx+3*(ids[k][1]-1), sx+3*n*(ids[k][0]-1),
+                   gl, lambda, pair);
+        z[k] = pair[1];
+        z[j] = pair[0];
+    }
+    return 0;
+}
+
+// Declined: the loop in line3_weights.f90 runs. Only roots that ssqmoments16 takes one by one come here.
+int linepot16_ssq_scale_r64(int64_t n, const double *tx, const double *sx,
+                            const double *w1, const double *w3, const double *w5, double *e1, double *e3,
+                            double *e5, const double *w7, double *e7)
+{
+    (void)n; (void)tx; (void)sx; (void)w1; (void)w3; (void)w5; (void)e1; (void)e3; (void)e5; (void)w7; (void)e7;
+    return 1;
 }

@@ -23,7 +23,7 @@ int sa16_metal_create(sa16_metal_kernels **kernels, id<MTLDevice> device);
 /* Finish outstanding uses before destroying the kernels. NULL is accepted. */
 int sa16_metal_destroy(sa16_metal_kernels *kernels);
 
-/* The solid angles of solidangle16_evaluate_solid_angle_integral_fast_r64
+/* The solid angles of solidangle_evaluate_solid_angle_integral_fast_r64
  * for triangular patches of one edge order (16 or 24), one threadgroup per
  * patch. Device arrays in Fortran order, with n = order, q = 29 n, p =
  * patches and m = offsets(p+1). offsets(p+1) is int, a zero-based

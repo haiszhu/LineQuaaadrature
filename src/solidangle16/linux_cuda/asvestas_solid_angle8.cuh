@@ -1,5 +1,5 @@
 // Order 8: the solid angle of a patch from its edges, for device code. The CPU has it in
-// asvestas_solid_angle8.f90.
+// asvestas_solid_angle.f90.
 #pragma once
 #include "../../rootfinder16/linux_cuda/rootfinder8.cuh"
 

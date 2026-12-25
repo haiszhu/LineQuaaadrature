@@ -1,26 +1,36 @@
-! Compatibility translation of linequad's MATLAB single-root odd-power moments.
-! Source revision and reference data are recorded in the spec.
+! The moments of an edge integral with its singularity taken out. An edge's integrand 1/|gamma(t)-x|^p is nearly
+! singular at the complex root z of |gamma(t)-x|^2 (rootfinder16). It is written as a smooth factor times 1/|t-z|^p, the
+! smooth factor is interpolated at the edge's Gauss nodes, and what is left are integrals over [-1,1] in closed form.
+! Three steps, for every order:
+!   1. Moments      I_p(k) = integral t^k/|t-z|^p dt, p = 1,3,5,7: rsqrt_pow_integrals_r64, here. Closed forms start the
+!                   recurrences in k. With a second root w, the root of the edge seen along the gauge vector,
+!                   I12(k) = integral t^k/(|t-z| |t-w|^2) dt: dual_rsqrt_pow_integrals_r64, in dual_root_moments.f90.
+!   2. Weights      The nodal weights w with sum_i w_i t_i^k = I(k): rsqrt_pow_integrals_apply_gl_transform_r64, in
+!                   gl_transform.f90, with a matrix prepared once for the nodes.
+!   3. Remainders   rsqrt_pow_remainder_moments_r64, here: with the weights of p = 1 used for the higher powers as well,
+!                   the part of the first Taylor term that these miss.
+! Order 16 loses many digits in the recurrences and the transform, and takes both with twice the digits. Orders 8 and 4
+! are short enough for FP64 and take steps 1 to 3 in one routine; an order's own arguments pick its version of
+! rsqrt_pow_remainder_moments_r64.
+!
+! The tuned kernels are tried first and return 0 when they did the work; the code here is what they compute, and runs
+! where they decline. Translated from linequad's MATLAB single-root odd-power moments.
 module line_ssq_moments
   use iso_fortran_env, only: real64, real128, int64
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_quiet_nan, ieee_value
-#if defined(SSQMOMENTS16_APPLE_NEON) || defined(SSQMOMENTS16_LINUX_X86)
-  use iso_c_binding, only: c_int64_t, c_double, c_int
-#endif
+  use iso_c_binding, only: c_int
+  use ssqmoments16_kernels_mod, only: single_nearby, i1_recurrence, pair_moments, dual_nearby, dual_weights, &
+       apply_gl, apply_gl_one
+  use ssqmoments8_kernels_mod, only: remainder_gl8
+  use ssqmoments4_kernels_mod, only: remainder_gl4
   implicit none
   private
   public :: rsqrt_pow_remainder_moments_r64, rsqrt_pow_exterior_remainder_r64
-  public :: rsqrt_pow_integrals_r64, dual_rsqrt_pow_integrals_r64, rsqrt_pow_integrals_two_r64
+  public :: rsqrt_pow_integrals_r64, dual_rsqrt_pow_integrals_r64, dual_rsqrt_pow_weights_r64
   public :: rsqrt_pow_integrals_prepare_gl_transform_r64, rsqrt_pow_integrals_apply_gl_transform_r64
-  public :: rsqrt_pow_integrals_apply_gl_transform_one_r64, dual_rsqrt_pow_integrals_two_r64
-
-#ifndef SSQMOMENTS16_APPLE_NEON
-  public :: dual_rsqrt_pow_weights_four_r64
-#endif
-
-#if defined(__GFORTRAN__) && !defined(SSQMOMENTS16_APPLE_NEON)
-  ! Keep this entry visible to the dual-root submodule with GNU Fortran.
+  public :: rsqrt_pow_integrals_apply_gl_transform_one_r64
+  ! Not for callers: GNU Fortran drops a private routine that only a submodule calls.
   public :: single_root_moments_r128
-#endif
 
   ! max_power selects I1 (1), I1/I3 (3), I1/I3/I5 (5), or with i7 given
   ! I1/I3/I5/I7 (7).
@@ -28,77 +38,11 @@ module line_ssq_moments
   interface rsqrt_pow_integrals_r64
     module procedure rsqrt_pow_integrals_r64, rsqrt_pow_integrals_order_r64
   end interface
+  interface rsqrt_pow_remainder_moments_r64
+    module procedure rsqrt_pow_remainder_moments16_r64, rsqrt_pow_remainder_moments8_r64, rsqrt_pow_remainder_moments4_r64
+  end interface
 
   interface
-#if defined(SSQMOMENTS16_APPLE_NEON) || defined(SSQMOMENTS16_LINUX_X86)
-    integer(c_int) function single_nearby(n,a,b,i1,i3,i5,max_power,i7) bind(C,name="ssqmoments16_single_nearby")
-      import c_int64_t, c_double, c_int
-      integer(c_int64_t), value :: n
-      real(c_double), value :: a,b
-      real(c_double), intent(out) :: i1(n)
-      real(c_double), intent(inout) :: i3(n),i5(n)
-      integer(c_int), value :: max_power
-      real(c_double), intent(inout), optional :: i7(n)
-    end function
-    subroutine i1_recurrence(n,a,b,initial_hi,initial_lo,i1) bind(C,name="ssqmoments16_i1_recurrence")
-      import c_int64_t, c_double
-      integer(c_int64_t), value :: n
-      real(c_double), value :: a,b
-      real(c_double), intent(in) :: initial_hi(2,3),initial_lo(2,3)
-      real(c_double), intent(out) :: i1(n)
-    end subroutine
-    integer(c_int) function dual_nearby(n,a,b,p,q,i12) bind(C,name="ssqmoments16_dual_nearby")
-      import c_int64_t, c_double, c_int
-      integer(c_int64_t), value :: n
-      real(c_double), value :: a,b,p,q
-      real(c_double), intent(out) :: i12(n)
-    end function
-    integer(c_int) function dual_nearby_i1(n,a,b,p,q,i12,i1) bind(C,name="ssqmoments16_dual_nearby_i1")
-      import c_int64_t, c_double, c_int
-      integer(c_int64_t), value :: n
-      real(c_double), value :: a,b,p,q
-      real(c_double), intent(out) :: i12(n), i1(n)
-    end function
-    subroutine pair_moments_vector(n, roots, initial_hi, initial_lo, i1, paired) &
-#ifdef SSQMOMENTS16_LINUX_X86
-        bind(C,name="ssqmoments16_pair_moments_avx2")
-#else
-        bind(C,name="ssqmoments16_pair_moments_neon")
-#endif
-      import c_int64_t, c_double, c_int
-      integer(c_int64_t), value :: n
-      real(c_double), intent(in) :: roots(4), initial_hi(2,3), initial_lo(2,3)
-      real(c_double), intent(out) :: i1(n), paired(n)
-    end subroutine
-#ifdef SSQMOMENTS16_APPLE_NEON
-    integer(c_int) function single_nearby_two(n,z,i1,i3) bind(C,name="ssqmoments16_single_nearby_two")
-      use iso_c_binding, only: c_double_complex
-      import c_int64_t, c_double, c_int
-      integer(c_int64_t), value :: n
-      complex(c_double_complex), intent(in) :: z(2)
-      real(c_double), intent(out) :: i1(n,2),i3(n,2)
-    end function
-    integer(c_int) function dual_nearby_two(n,z,w,i12) bind(C,name="ssqmoments16_dual_nearby_two")
-      use iso_c_binding, only: c_double_complex
-      import c_int64_t, c_double, c_int
-      integer(c_int64_t), value :: n
-      complex(c_double_complex), intent(in) :: z(2),w(2)
-      real(c_double), intent(out) :: i12(n,2)
-    end function
-    subroutine apply_gl_neon(n,hi,lo,moments) bind(C,name="ssqmoments16_apply_gl_neon")
-      import c_int64_t, c_double
-      integer(c_int64_t), value :: n
-      real(c_double), intent(in) :: hi(n,n),lo(n,n)
-      real(c_double), intent(inout) :: moments(n,2)
-    end subroutine
-    integer(c_int) function try_gl_one_neon(n,hi,lo,moments) bind(C,name="ssqmoments16_try_gl_one_neon")
-      import c_int, c_int64_t, c_double
-      integer(c_int64_t), value :: n
-      real(c_double), intent(in) :: hi(n,n),lo(n,n)
-      real(c_double), intent(inout) :: moments(n)
-    end function
-#endif
-#endif
     ! The optional i1 receives the single-root I1 moments of z1, bit for bit
     ! those of rsqrt_pow_integrals_r64(z1,n,...,max_power=1). A nonzero I1
     ! status replaces a zero dual status.
@@ -123,23 +67,15 @@ module line_ssq_moments
       real(real64), intent(in) :: hi(n,n),lo(n,n)
       real(real64), intent(inout) :: moments(n,2)
     end subroutine
-    ! I12 only for two targets. Column j corresponds to the roots z(j), w(j).
-    module subroutine dual_rsqrt_pow_integrals_two_r64(z,w,n,i12,ier)
-      complex(real64), intent(in) :: z(2),w(2)
-      integer(int64), intent(in) :: n
-      real(real64), intent(out) :: i12(n,2)
-      integer(int64), intent(out) :: ier
-    end subroutine
-#ifndef SSQMOMENTS16_APPLE_NEON
-    ! I12 nodal weights with one independent target per column.
-    module subroutine dual_rsqrt_pow_weights_four_r64(z,w,n,hi,lo,weights,ier)
-      complex(real64), intent(in) :: z(4),w(4)
-      integer(int64), intent(in) :: n
+    ! The nodal weights of I12 for count <= 4 targets. Column j belongs to the
+    ! roots z(j), w(j).
+    module subroutine dual_rsqrt_pow_weights_r64(count,z,w,n,hi,lo,weights,ier)
+      integer(int64), intent(in) :: count,n
+      complex(real64), intent(in) :: z(count),w(count)
       real(real64), intent(in) :: hi(n,n),lo(n,n)
-      real(real64), intent(out) :: weights(n,4)
+      real(real64), intent(out) :: weights(n,count)
       integer(int64), intent(out) :: ier
     end subroutine
-#endif
     ! One column, with the same compensation and ordering as the paired transform.
     module subroutine rsqrt_pow_integrals_apply_gl_transform_one_r64(n,hi,lo,moments)
       integer(int64), intent(in) :: n
@@ -191,7 +127,7 @@ contains
   ! Request [K3], [K3,K5], ... by the length of correction. The caller applies
   ! aimag(K_p*v)/b to each affine coefficient v, retaining the sign of b.
   ! ier=1 invalid input, 2 real root, 3 range error.
-  subroutine rsqrt_pow_remainder_moments_r64(z,n,tgl,w1,correction,ier)
+  subroutine rsqrt_pow_remainder_moments16_r64(z,n,tgl,w1,correction,ier)
     complex(real64), intent(in) :: z
     integer(int64), intent(in) :: n
     real(real64), intent(in) :: tgl(n),w1(n)
@@ -269,30 +205,7 @@ contains
     if(.not.all(ieee_is_finite(real(correction,real64))))return
     if(.not.all(ieee_is_finite(aimag(correction))))return
     ier=0
-  end subroutine rsqrt_pow_remainder_moments_r64
-
-  ! One single root per column. Mixed pairs retain each root's own
-  ! precision and status checks through the existing one-target routine.
-  subroutine rsqrt_pow_integrals_two_r64(z,n,i1,i3,ier)
-    complex(real64), intent(in) :: z(2)
-    integer(int64), intent(in) :: n
-    real(real64), intent(out) :: i1(n,2),i3(n,2)
-    integer(int64), intent(out) :: ier
-    integer :: j
-#ifdef SSQMOMENTS16_APPLE_NEON
-    if (single_nearby_two(n,z,i1,i3)/=0) then
-      ier=0
-      return
-    end if
-#endif
-    block
-      real(real64) :: unused5(n)
-      do j=1,2
-        call rsqrt_pow_integrals_order_r64(z(j),n,i1(:,j),i3(:,j),unused5,ier,3)
-        if (ier/=0) return
-      end do
-    end block
-  end subroutine
+  end subroutine rsqrt_pow_remainder_moments16_r64
 
   subroutine rsqrt_pow_integrals_r64(z1,n,i1,i3,i5,ier,compute_i5)
     complex(real64), intent(in) :: z1
@@ -313,10 +226,9 @@ contains
     real(real64), intent(out), optional :: i7(n)
     logical :: compute_i3,compute_i5
     real(real64) :: zr,zi,nan_value
-#if defined(SSQMOMENTS16_APPLE_NEON) || defined(SSQMOMENTS16_LINUX_X86)
     real(real128) :: seed1(2), seed3(2), unused5(2), bounds(2), initial(2,3)
     real(real64) :: initial_hi(2,3)
-#endif
+    integer(c_int) :: declined
 
     nan_value=ieee_value(0.0_real64,ieee_quiet_nan)
     i1=nan_value; i3=nan_value; i5=nan_value
@@ -331,8 +243,7 @@ contains
     ier=2
     if(zi==0.and.abs(zr)<=1)return
 
-#if defined(SSQMOMENTS16_APPLE_NEON) || defined(SSQMOMENTS16_LINUX_X86)
-    if(single_nearby(n,zr,zi,i1,i3,i5,int(max_power,c_int),i7)/=0)then
+    if(single_nearby(n,zr,zi,i1,i3,i5,int(max_power,c_int),i7)==0)then
       ier=0
       return
     end if
@@ -348,14 +259,15 @@ contains
       initial(:,3)=bounds
       initial_hi=real(initial,real64)
       if(compute_i3)then
-        call pair_moments_vector(n,[zr,zi,zr,zi],initial_hi,real(initial-real(initial_hi,real128),real64),i1,i3)
+        declined=pair_moments(n,[zr,zi,zr,zi],initial_hi,real(initial-real(initial_hi,real128),real64),i1,i3)
       else
-        call i1_recurrence(n,zr,zi,initial_hi,real(initial-real(initial_hi,real128),real64),i1)
+        declined=i1_recurrence(n,zr,zi,initial_hi,real(initial-real(initial_hi,real128),real64),i1)
       end if
-      ier=0
-      return
+      if(declined==0)then
+        ier=0
+        return
+      end if
     end if
-#endif
     if(max_power==7)then
       call rsqrt_pow_integrals_order_fallback_r64(z1,n,i1,i3,i5,ier,compute_i3,compute_i5,i7)
     else
@@ -491,5 +403,104 @@ contains
     do k=2,n-1
       m7(k+1)=m5(k-1)-b*m7(k)-c*m7(k-1)
     end do
+  end subroutine
+
+  subroutine rsqrt_pow_remainder_moments8_r64(n,z,tgl,transform_hi,w1,correction,correction5,weights)
+    ! For the roots z = a+ib, b > 0, w1(j,i) is |tgl(j)-z(i)| times the weight
+    ! lambda_j of 1/|t-z(i)| at the Gauss nodes tgl, and correction(i) the
+    ! first remainder of rsqrt_pow_remainder_moments_r64,
+    !   int (t-conj(z))/|t-z|^3 dt - sum_j lambda_j (tgl_j-conj(z))/|tgl_j-z|^2.
+    ! weights(:,i) are the lambda_j themselves.
+    ! With correction, correction5(i) is the second, with |t-z|^5 and |tgl_j-z|^4.
+    ! transform_hi comes from rsqrt_pow_integrals_prepare_gl_transform_r64.
+    ! The moments of t^k/|t-z| run upward in k, which amplifies rounding like
+    ! rho^k, rho the Bernstein ellipse of z. For order 8 and rho < 5 that leaves
+    ! 1e-11 in the last moment, which only meets the seventh power.
+    integer(int64), intent(in) :: n
+    complex(real64), intent(in) :: z(n)
+    real(real64), intent(in) :: tgl(8),transform_hi(8,8)
+    real(real64), intent(out) :: w1(8,n)
+    complex(real64), intent(out), optional :: correction(n),correction5(n)
+    real(real64), intent(out), optional :: weights(8,n)
+    real(real64) :: a,b,u(2),r(2),s(2),m(0:7),lambda(8),q(8),im,im5,tail(2)
+    integer(int64) :: i
+    integer :: k
+
+    if (remainder_gl8(n,z,tgl,transform_hi,w1,correction,correction5,weights)==0) return
+    do i=1,n
+      a=real(z(i),real64)
+      b=aimag(z(i))
+      ! From the first end and to the second.
+      u=[1+a,1-a]
+      r=sqrt(u**2+b**2)
+      s=r+abs(u)
+      if (u(1)<0) then
+        m(0)=log(s(2)/s(1))
+      else if (u(2)<0) then
+        m(0)=log(s(1)/s(2))
+      else
+        m(0)=log(s(1)*s(2)/b**2)
+      end if
+      m(1)=r(2)-r(1)+a*m(0)
+      do k=2,7
+        m(k)=(r(2)+(-1)**k*r(1)+(2*k-1)*a*m(k-1)-(k-1)*(a*a+b*b)*m(k-2))/k
+      end do
+      lambda=matmul(transform_hi,m)
+      q=(tgl-a)**2+b**2
+      w1(:,i)=lambda*sqrt(q)
+      if (present(weights)) weights(:,i)=lambda
+      if (.not.present(correction)) cycle
+      if (minval(u)<0) then
+        im=-4*a/(r(1)*r(2)*(u(2)*r(1)-u(1)*r(2)))
+        ! From each end to infinity, away from the root.
+        tail=(2*r+abs(u))/(3*r**3*s**2)
+        im5=abs(tail(1)-tail(2))
+      else
+        im=(u(2)*r(1)+u(1)*r(2))/(r(1)*r(2)*b**2)
+        im5=(sum(u/r**3)+2*im)/(3*b**2)
+      end if
+      correction(i)=cmplx((r(2)-r(1))/(r(1)*r(2))-sum(lambda*(tgl-a)/q),b*(im-sum(lambda/q)),real64)
+      if (present(correction5)) correction5(i)=cmplx((1/r(1)**3-1/r(2)**3)/3-sum(lambda*(tgl-a)/q**2), &
+           b*(im5-sum(lambda/q**2)),real64)
+    end do
+  end subroutine
+
+  subroutine rsqrt_pow_remainder_moments4_r64(nquad,n,z,tgl,transform_hi,transform_lo,depth,w1,correction)
+    ! For the nonreal roots z = a+ib, w1(j,i) is |tgl(j)-z(i)| times the weight
+    ! lambda_j of 1/|t-z(i)| at the nquad = 4 or 5 Gauss nodes tgl, and
+    ! correction(k,i), k <= depth, the remainder K_(2k+1) of
+    ! rsqrt_pow_remainder_moments_r64,
+    !   int (t-conj(z))/|t-z|^(2k+1) dt - sum_j lambda_j (tgl_j-conj(z))/|tgl_j-z|^(2k).
+    ! The transform comes from rsqrt_pow_integrals_prepare_gl_transform_r64. The
+    ! tuned kernel keeps about 1e-13 in FP64; if it leaves a root, all take the
+    ! general routines.
+    integer(int64), intent(in) :: nquad,n,depth
+    complex(real64), intent(in) :: z(n)
+    real(real64), intent(in) :: tgl(nquad),transform_hi(nquad,nquad),transform_lo(nquad,nquad)
+    real(real64), intent(out) :: w1(nquad,n)
+    complex(real64), intent(out) :: correction(depth,n)
+    integer(int64) :: i,status
+
+    if (n<1) return
+    if (remainder_gl4(nquad,n,z,tgl,transform_hi,transform_lo,depth,w1,correction)==0) return
+    do i=1,n
+      call weights(nquad,tgl,transform_hi,transform_lo,w1(:,i))
+      if (depth<1) cycle
+      call rsqrt_pow_remainder_moments_r64(z(i),nquad,tgl,w1(:,i),correction(:,i),status)
+      if (status/=0) error stop 'rsqrt_pow_remainder_moments4_r64: remainder'
+    end do
+
+  contains
+
+    subroutine weights(k,t,hi,lo,w)
+      integer(int64), intent(in) :: k
+      real(real64), intent(in) :: t(k),hi(k,k),lo(k,k)
+      real(real64), intent(out) :: w(k)
+      real(real64) :: unused3(k),unused5(k)
+      call rsqrt_pow_integrals_r64(z(i),k,w,unused3,unused5,status,1)
+      if (status/=0) error stop 'rsqrt_pow_remainder_moments4_r64: moments'
+      call rsqrt_pow_integrals_apply_gl_transform_one_r64(k,hi,lo,w)
+      w=w*abs(t-z(i))
+    end subroutine
   end subroutine
 end module line_ssq_moments

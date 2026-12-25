@@ -110,7 +110,7 @@ int rf16_metal_roots_ssq_r64(const rf16_metal_kernels *kernels, int patches, int
     RF16MetalKernels *k = (__bridge RF16MetalKernels *)(void *)kernels;
     // Route: 2/(rho+1/rho) and 2/(rho-1/rho) as pairs, the optional arrays,
     // then the Gauss nodes and the barycentric weights of
-    // linepot16_build_ssq_weights_r64 as pairs, and the nodes' third floats.
+    // linepot_build_ssq_weights_r64 as pairs, and the nodes' third floats.
     struct {
         float major[2], minor[2];
         int optional, padding;

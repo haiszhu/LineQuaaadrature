@@ -1,4 +1,4 @@
-! Based on linequad/matlab/src/dual_rsqrt_pow_integrals.m, revision 54cc25e.
+! Based on linequad's dual_rsqrt_pow_integrals.m.
 submodule (line_ssq_moments) dual_root_moments
   implicit none
   real(real128), parameter :: one=1.0_real128, series_tol=epsilon(1.0_real64)/2.0_real128
@@ -7,48 +7,20 @@ contains
 
   module procedure dual_rsqrt_pow_integrals_r64
     integer(int64) :: single_ier
-#if defined(SSQMOMENTS16_APPLE_NEON) || defined(SSQMOMENTS16_LINUX_X86)
-    integer(c_int) :: nearby
-#endif
 
-#if defined(SSQMOMENTS16_APPLE_NEON) || defined(SSQMOMENTS16_LINUX_X86)
     if (.not.compute_grad_moments) then
-      if (present(i1)) then
-        nearby=dual_nearby_i1(n,real(z1,real64),aimag(z1),real(z2,real64),aimag(z2),i12,i1)
-      else
-        nearby=dual_nearby(n,real(z1,real64),aimag(z1),real(z2,real64),aimag(z2),i12)
-      end if
-      if(nearby/=0)then
+      if (dual_nearby(n,real(z1,real64),aimag(z1),real(z2,real64),aimag(z2),i12,i1)==0) then
         ier=0
         i32=ieee_value(0.0_real64,ieee_quiet_nan)
         i14=i32
         return
       end if
     end if
-#endif
     call dual_rsqrt_pow_integrals_fallback_r64(z1,z2,n,i12,i32,i14,ier,compute_grad_moments)
     if (present(i1)) then
       call rsqrt_pow_integrals_i1_r64(z1,n,i1,single_ier)
       if (ier==0) ier=single_ier
     end if
-  end procedure
-
-  module procedure dual_rsqrt_pow_integrals_two_r64
-    integer :: j
-#ifdef SSQMOMENTS16_APPLE_NEON
-    if (dual_nearby_two(n,z,w,i12)/=0) then
-      ier=0
-      return
-    end if
-#endif
-    ! Apply the original domain tests and fallback independently per target.
-    block
-      real(real64) :: unused32(n),unused14(n)
-      do j=1,2
-        call dual_rsqrt_pow_integrals_r64(z(j),w(j),n,i12(:,j),unused32,unused14,ier,.false.)
-        if (ier/=0) return
-      end do
-    end block
   end procedure
 
   ! Scratch arrays live here, outside the vector path.
@@ -72,10 +44,8 @@ contains
     real(real128) :: distance_sq, projected_sq, separation_sq
     real(real128), parameter :: coincident_tol_sq=(100*epsilon(1.0_real64))**2
     logical :: projected_far
-#if defined(SSQMOMENTS16_APPLE_NEON) || defined(SSQMOMENTS16_LINUX_X86)
     real(real128) :: seed1(2), unused3(2), unused5(2), bounds(2), initial(2,3)
     real(real64) :: initial_hi(2,3), i1(24)
-#endif
 
     distance_root = cmplx(real(z1, real128), abs(real(aimag(z1), real128)), kind=real128)
     projected_root = cmplx(real(z2, real128), abs(real(aimag(z2), real128)), kind=real128)
@@ -107,23 +77,24 @@ contains
       end if
       if (projected_far) then
         call far_projected_moments(distance_root,projected_root,value,gradient32,gradient14,compute_grad_moments)
-#if defined(SSQMOMENTS16_APPLE_NEON) || defined(SSQMOMENTS16_LINUX_X86)
-      else if (.not.compute_grad_moments .and. n>=2 .and. n<=24 &
-          .and. max(distance_sq,projected_sq)<=1.21_real128 &
-          .and. min(aimag(distance_root),aimag(projected_root))>=0.001_real128) then
-        call single_root_moments_r128(distance_root,2_int64,seed1,unused3,unused5,.false.,.false.,bounds)
-        initial(1,1:2)=seed1
-        call i12_first_two(real(distance_root,real128),aimag(distance_root),projected_root,n,initial(2,1),initial(2,2))
-        initial(:,3)=bounds
-        initial_hi=real(initial,real64)
-        call pair_moments_vector(n,[real(distance_root,real64),real(aimag(distance_root),real64), &
-             real(projected_root,real64),real(aimag(projected_root),real64)], &
-             initial_hi,real(initial-real(initial_hi,real128),real64),i1(:n),i12)
-        i32=ieee_value(0.0_real64,ieee_quiet_nan)
-        i14=i32
-        return
-#endif
       else
+        ! Near both roots, binary128 seeds start the recurrence of the tuned kernel.
+        if (.not.compute_grad_moments .and. n>=2 .and. n<=24 &
+            .and. max(distance_sq,projected_sq)<=1.21_real128 &
+            .and. min(aimag(distance_root),aimag(projected_root))>=0.001_real128) then
+          call single_root_moments_r128(distance_root,2_int64,seed1,unused3,unused5,.false.,.false.,bounds)
+          initial(1,1:2)=seed1
+          call i12_first_two(real(distance_root,real128),aimag(distance_root),projected_root,n,initial(2,1),initial(2,2))
+          initial(:,3)=bounds
+          initial_hi=real(initial,real64)
+          if (pair_moments(n,[real(distance_root,real64),real(aimag(distance_root),real64), &
+               real(projected_root,real64),real(aimag(projected_root),real64)], &
+               initial_hi,real(initial-real(initial_hi,real128),real64),i1(:n),i12)==0) then
+            i32=ieee_value(0.0_real64,ieee_quiet_nan)
+            i14=i32
+            return
+          end if
+        end if
         call closed_form_moments(distance_root,projected_root,value,gradient32,gradient14,compute_grad_moments)
       end if
     end if

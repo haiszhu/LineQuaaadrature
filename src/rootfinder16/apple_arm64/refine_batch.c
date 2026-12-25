@@ -101,12 +101,13 @@ static inline int lane_set(uint64x2_t mask, int lane)
  * the zero-based targets to refine on this edge. tinit, troot and flags are
  * column-major (edges, m) arrays; only the listed pairs of this edge are read
  * or written. */
-void rootfinder16_refine_edge_neon(int64_t nc, const double *coef, int64_t count,
-                                   const int64_t *pairs, const double *tx,
-                                   int64_t edges, int64_t edge,
-                                   const double _Complex *tinit,
-                                   double _Complex *troot, int64_t *flags)
+int rootfinder16_refine_edge_r64(int64_t nc, const double *coef, int64_t count,
+                                 const int64_t *pairs, const double *tx,
+                                 int64_t edges, int64_t edge,
+                                 const double _Complex *tinit,
+                                 double _Complex *troot, int64_t *flags)
 {
+    if (nc < 2 || nc > MAX_COEFF) return 1;
     const double tol = 1e-15;
     monic_series s;
     prepare(nc, coef, &s);
@@ -244,4 +245,5 @@ void rootfinder16_refine_edge_neon(int64_t nc, const double *coef, int64_t count
             }
         }
     }
+    return 0;
 }

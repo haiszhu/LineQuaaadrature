@@ -113,18 +113,18 @@ static void apply(int64_t n, const double *hi, const double *lo, double *moments
 }
 
 __attribute__((target("avx2,fma")))
-int ssqmoments16_try_gl_avx2(int64_t n, const double *hi, const double *lo, double *moments)
+int ssqmoments16_apply_gl_r64(int64_t n, const double *hi, const double *lo, double *moments)
 {
-    if (n != 16 && n != 24) return 0;
+    if (n != 16 && n != 24) return 1;
     if (!apply_symmetric(2, n, hi, lo, moments)) apply(n, hi, lo, moments);
-    return 1;
+    return 0;
 }
 
 __attribute__((target("avx2,fma")))
-int ssqmoments16_try_gl_one_avx2(int64_t n, const double *hi, const double *lo, double *moments)
+int ssqmoments16_apply_gl_one_r64(int64_t n, const double *hi, const double *lo, double *moments)
 {
-    if (n != 16 && n != 24) return 0;
-    return apply_symmetric(1, n, hi, lo, moments);
+    if (n != 16 && n != 24) return 1;
+    return !apply_symmetric(1, n, hi, lo, moments);
 }
 
 /* The four I12 values of each degree arrive in a single vector. Reflect

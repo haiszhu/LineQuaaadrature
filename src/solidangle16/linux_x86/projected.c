@@ -78,7 +78,7 @@ static int project(int64_t m,int n,const double *tx,const double *sx,int64_t str
                 double complex step=CMPLX(f.x[l],f.y[l])/CMPLX(df.x[l],df.y[l]);
                 z.x[l]-=creal(step);
                 z.y[l]-=cimag(step);
-                if(cabs(step)<=fmax(1e-8*fabs(z.y[l]),1e-15)){
+                if(creal(step)*creal(step)+cimag(step)*cimag(step)<=fmax(1e-16*z.y[l]*z.y[l],1e-30)){
                     roots[ids[l]]=CMPLX(z.x[l],z.y[l]);
                     live&=~(1<<l);
                 }
@@ -88,13 +88,50 @@ static int project(int64_t m,int n,const double *tx,const double *sx,int64_t str
     }
     return 1;
 }
+
+static double sum4(vec a)
+{
+    __m128d b=_mm_add_pd(_mm256_castpd256_pd128(a),_mm256_extractf128_pd(a,1));
+    return _mm_cvtsd_f64(_mm_add_sd(b,_mm_unpackhi_pd(b,b)));
+}
+
+static void sums4(int64_t n,const double *tx,const double *sx,const double *e1,const double *e2,
+       const double *qhat,const double *dgamma,const double *t,const double *w,const double *w1,
+       const double *w12,const double *z,const double *root,double *sums)
+{
+    vec s0=_mm256_setzero_pd(),s1=s0,s2=s0;
+    for(int64_t k=0;k<n;k+=4){
+        const double *s=sx+3*k,*g=dgamma+2*k;
+        vec d[3];
+        for(int c=0;c<3;c++)d[c]=_mm256_setr_pd(s[c],s[3+c],s[6+c],s[9+c])-tx[c];
+        vec re=dot(d,e1),im=dot(d,e2),a=dot(d,qhat)/_mm256_sqrt_pd(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);
+        vec gr=_mm256_setr_pd(g[0],g[2],g[4],g[6]),gi=_mm256_setr_pd(g[1],g[3],g[5],g[7]);
+        vec x=_mm256_loadu_pd(t+k),u=x-root[0],v=x-z[0];
+        vec h=(gi*re-gr*im)/(re*re+im*im)-root[1]/(u*u+root[1]*root[1]);
+        s0+=_mm256_loadu_pd(w+k)*h;
+        s1+=_mm256_loadu_pd(w1+k)*(a*h);
+        s2+=_mm256_loadu_pd(w12+k)*(_mm256_sqrt_pd(v*v+z[1]*z[1])*a);
+    }
+    sums[0]=sum4(s0);
+    sums[1]=sum4(s1);
+    sums[2]=sum4(s2);
+}
 #pragma GCC pop_options
 
-int solidangle16_project_avx2(int64_t m,int64_t n,const double *tx,const double *sx,int64_t stride,
+int solidangle16_root_sums_r64(int64_t n,const double *tx,const double *sx,const double *e1,const double *e2,
+       const double *qhat,const double *dgamma,const double *t,const double *w,const double *w1,
+       const double *w12,const double *z,const double *root,double *sums)
+{
+    if(n%4 || !__builtin_cpu_supports("avx2"))return 1;
+    sums4(n,tx,sx,e1,e2,qhat,dgamma,t,w,w1,w12,z,root,sums);
+    return 0;
+}
+
+int solidangle16_project_r64(int64_t m,int64_t n,const double *tx,const double *sx,int64_t stride,
        const int64_t *route,const double complex *seed,const double *e1,const double *e2,
        const double *leg,const double *first,const double *second,double complex *roots)
 {
     const char *b=getenv("LP16_LAPLACE_BACKEND");
-    if((n!=16 && n!=24) || !b || strcmp(b,"avx2") || !__builtin_cpu_supports("avx2"))return 0;
-    return project(m,(int)n,tx,sx,stride,route,seed,e1,e2,leg,first,second,roots);
+    if((n!=16 && n!=24) || !b || strcmp(b,"avx2") || !__builtin_cpu_supports("avx2"))return 1;
+    return !project(m,(int)n,tx,sx,stride,route,seed,e1,e2,leg,first,second,roots);
 }

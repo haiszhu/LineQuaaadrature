@@ -49,13 +49,13 @@ static void accumulate(int64_t targets, int64_t nodes, const double *tx, const d
     }
 }
 
-int solidangle16_try_asvestas_avx2(int64_t targets, int64_t nodes, const double *tx, const double *sx,
-                                   const double *wc, const double *qhat, const int64_t *route,
-                                   int64_t stride, int64_t level, double *ias)
+int solidangle16_asvestas_r64(int64_t targets, int64_t nodes, const double *tx, const double *sx,
+                              const double *wc, const double *qhat, const int64_t *route,
+                              int64_t stride, int64_t level, double *ias)
 {
-    if (targets < 4) return 0;
+    if (targets < 4) return 1;
     const char *backend = getenv("LP16_LAPLACE_BACKEND");
-    if (!backend || strcmp(backend, "avx2") != 0 || !__builtin_cpu_supports("avx2")) return 0;
+    if (!backend || strcmp(backend, "avx2") != 0 || !__builtin_cpu_supports("avx2")) return 1;
     accumulate(targets, nodes, tx, sx, wc, qhat, route, stride, level, ias);
-    return 1;
+    return 0;
 }

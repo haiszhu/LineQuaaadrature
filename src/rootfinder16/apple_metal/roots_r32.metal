@@ -1,6 +1,6 @@
 // Roots for the line quadrature of triangular patches in FP32, one source
 // patch per threadgroup, after the FP32 path of src/linux_cuda/roots.cu
-// (rf16_cuda_roots_ssq_r32, src/linux_cuda/fp32.md). Each target-edge pair
+// (rf16_cuda_roots_ssq_r32). Each target-edge pair
 // gets the chord seed, Newton and then Muller on the first 16 Legendre
 // coefficients with a step tolerance of 5e-7, the refinement level and, at
 // level 4, the barycentric Newton polish on all edge nodes. Input, arithmetic
