@@ -14,7 +14,8 @@ extern "C" {
  * position has a third float, (float)(x - high - low), in an array of its
  * own: the three are the FP64 value exactly. The _r32 call has FP32 inputs
  * and outputs, as on CUDA. Every call returns 0, 1 for an invalid argument,
- * or 2 when the device cannot compile or hold the kernels. */
+ * 2 when the device cannot compile or hold the kernels, or 3 for orders 8 and
+ * 4, which are not written yet. */
 
 /* The compiled kernels, bound to one device. Blocking. */
 typedef struct sa16_metal_kernels sa16_metal_kernels;

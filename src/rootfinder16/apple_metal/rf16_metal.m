@@ -77,6 +77,7 @@ int rf16_metal_roots_ssq_r64(const rf16_metal_kernels *kernels, int patches, int
 {
     static const int layout[] = {RF16_METAL_ROOTS};
     if (patches == 0 && (order == 16 || order == 24)) return 0;
+    if (order == 8 || order == 4) return 3;
     if (!kernels || patches < 0 || (order != 16 && order != 24) || !commands || !offsets || !tx || !gl || !sx ||
         !coeff || !roots || !steps || !levels || offsets.length < ((size_t)patches + 1) * sizeof(int) ||
         sx.length < (size_t)patches * 18 * order * sizeof(float) ||
@@ -154,6 +155,7 @@ int rf16_metal_roots_ssq_r32(const rf16_metal_kernels *kernels, int patches, int
 {
     static const int layout[] = {RF16_METAL_ROOTS_R32};
     if (patches == 0 && (order == 16 || order == 24)) return 0;
+    if (order == 8 || order == 4) return 3;
     if (!kernels || patches < 0 || (order != 16 && order != 24) || !commands || !offsets || !tx || !gl || !sx ||
         !coeff || !roots || !steps || !levels || offsets.length < ((size_t)patches + 1) * sizeof(int) ||
         gl.length < (size_t)order * sizeof(float) || sx.length < (size_t)patches * 9 * order * sizeof(float) ||

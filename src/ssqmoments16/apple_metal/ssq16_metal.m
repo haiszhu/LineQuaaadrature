@@ -106,6 +106,7 @@ static int weights(const ssq16_metal_kernels *kernels, int patches, int order, i
 {
     static const int layout[] = {SSQ16_METAL_WEIGHTS};
     if (patches == 0 && (order == 16 || order == 24)) return 0;
+    if (order == 8 || order == 4) return 3;
     const size_t pair = 2 * sizeof(float);
     if (!kernels || patches < 0 || (order != 16 && order != 24) || !commands || !offsets || !levels || !roots ||
         !gl || !leg || !w1 || !w3 || !info || w1 == w3 || (fifth && (!w5 || w5 == w1 || w5 == w3)) ||
@@ -185,6 +186,7 @@ static int weights32(const ssq16_metal_kernels *kernels, int patches, int order,
 {
     static const int layout[] = {SSQ16_METAL_WEIGHTS_R32};
     if (patches == 0 && (order == 16 || order == 24)) return 0;
+    if (order == 8 || order == 4) return 3;
     const size_t single = sizeof(float), n = (size_t)order;
     if (!kernels || patches < 0 || (order != 16 && order != 24) || !commands || !offsets || !levels || !roots ||
         !gl || !leg || !w1 || !w3 || !info || w1 == w3 || (fifth && (!w5 || w5 == w1 || w5 == w3)) ||

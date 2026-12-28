@@ -1,0 +1,25 @@
+$ void pg_gpu_reserve(double bytes, int64_t *address);
+$ int solidangle_evaluate_solid_angle_integral_fast_r64_mex_();
+
+@function [weff1,weff3,weff5,omega] = solidangle_evaluate_solid_angle_integral_fast_r64_mex(ikernel,ref,device,npatches,local_start,m,tx,self,hself,group,qhat,nr,edge,deriv,r_vert,rfc,troot,weff1,weff3,weff5)
+% Step 6: the solid angle of each patch at its near targets, with 2 pi for targets on it.
+% CPU: written. GPU: orders 16 and 8 on Metal. No code yet for order 4, nor for the Laplace DLPnn.
+persistent told
+address = ref.solidangle; npatches1 = npatches+1; corners = 3*npatches; samples = 3*nr*npatches; roots = 3*m;
+if isscalar(tx)   % on the GPU: every array is an address
+  bytes = 4*m*(ref.nfit(ikernel,2) ~= 1);   % 1: the step makes its arrays
+# pg_gpu_reserve(double bytes, output int64_t[1] omega);
+# solidangle_evaluate_solid_angle_integral_fast_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int64_t local_start, int64_t[1] m, int64_t tx, int64_t self, int64_t hself, int64_t group, int64_t qhat, int[1] nr, int64_t edge, int64_t deriv, int64_t r_vert, int64_t rfc, int64_t troot, int64_t weff1, int64_t weff3, int64_t weff5, int64_t omega, output int[1] info);
+else
+  ng = ref.ng;
+  omega = zeros(m,1);
+  self = double(self); hself = double(hself); troot = complex(troot);
+  if device ~= 0, info = -3; else
+# solidangle_evaluate_solid_angle_integral_fast_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int64_t[npatches1] local_start, int64_t[1] m, double[3,m] tx, int[m] self, int[m] hself, int[m] group, double[3,npatches] qhat, int[1] nr, double[3,samples] edge, double[3,samples] deriv, double[3,corners] r_vert, int64_t[3,m] rfc, dcomplex[3,m] troot, inout double[ng,roots] weff1, inout double[ng,roots] weff3, inout double[ng,roots] weff5, inout double[m] omega, output int[1] info);
+  end
+  weff1 = reshape(weff1,ng,3,m); weff3 = reshape(weff3,ng,3,m); weff5 = reshape(weff5,ng,3,m);
+end
+if info == -3, text = sprintf('solidangle_evaluate_solid_angle_integral_fast_r64: not written yet for nv %d, device %d',ref.nv,device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end
+elseif info ~= 0, error('rrq:info','solidangle_evaluate_solid_angle_integral_fast_r64: info = %d',info); end
+end

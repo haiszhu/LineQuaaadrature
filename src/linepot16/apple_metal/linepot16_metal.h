@@ -13,7 +13,8 @@ extern "C" {
  * double: in the _r64 call every FP64 value x is two floats,
  * high = (float)x then low = (float)(x - high), about 48 bits. The _r32 call
  * is FP32 throughout, as on CUDA. Every call returns 0, 1 for an invalid
- * argument, or 2 when the device cannot compile the kernels. */
+ * argument, 2 when the device cannot compile the kernels, or 3 for orders 8
+ * and 4, which are not written yet. */
 
 /* The compiled kernels, bound to one device. Blocking. */
 typedef struct linepot16_metal_kernels linepot16_metal_kernels;
@@ -49,8 +50,8 @@ int linepot16_metal_uniform_r64(const linepot16_metal_kernels *kernels, int patc
                                 id<MTLBuffer> p, id<MTLBuffer> levels, id<MTLBuffer> w1, id<MTLBuffer> w3,
                                 id<MTLCommandBuffer> commands);
 
-/* The same in FP32, after linepot16_cuda_uniform_r32
- *, with its argument list. Every floating-point
+/* The same in FP32, after linepot16_cuda_uniform_r32,
+ * with its argument list. Every floating-point
  * array is float: tx(3,pairs), sxbd(3,q,3,patches), wparam(q), w1 and w3
  * (order,3,pairs), and pt(order,q), the transposed table
  * pt = transpose(real(p,c_float)) of the CPU's p(q,order). Centre targets and

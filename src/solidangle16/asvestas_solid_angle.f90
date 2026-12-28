@@ -18,17 +18,32 @@
 ! The tuned kernels are tried first; the code here is what they compute, and runs where they decline.
 module solidangle
   use iso_fortran_env, only: real64, int64
+  use iso_c_binding, only: c_ptr, c_null_ptr
   use line_ssq_moments, only: dual_rsqrt_pow_integrals_r64, dual_rsqrt_pow_weights_r64, &
        rsqrt_pow_integrals_apply_gl_transform_r64
   use solidangle16_kernels_mod, only: asvestas_targets, project_targets, root_sums
-  use solidangle8_kernels_mod, only: swap_gl8_kernel, uniform_gl8_kernel
+  use solidangle8_kernels_mod, only: swap_gl8_kernel, uniform_gl8_kernel, &
+       solidangle8_gpu_evaluate_solid_angle_integral_fast_r64
   use solidangle4_kernels_mod, only: swap_gl5
   implicit none
   private
   public :: solidangle_evaluate_solid_angle_integral_fast_r64
   public :: solidangle4_evaluate_solid_angle_integral_fast_r64  ! for a caller whose arrays the shared name cannot match
 
+  ! The tables for one order are set by rrq_reference_r64. The nr samples of an edge have the nodes tgl at
+  ! swap+1, and at orders 16 and 8 are those of the four levels. Order 4 has these in uniform instead.
+  type, public :: solidangle_tables
+    integer :: nv=0,nr=0,ng=0,swap=0                         ! nodes of a patch, samples and weights of an edge
+    integer(int64) :: nq(4)=0
+    real(real64), pointer, contiguous :: tgl(:)=>null(),wgl(:)=>null(),legmat(:,:)=>null()
+    real(real64), pointer, contiguous :: transform_hi(:,:)=>null(),transform_lo(:,:)=>null()
+    real(real64), pointer, contiguous :: wparam(:)=>null(),uniform(:,:,:)=>null()
+    type(c_ptr) :: gpu=c_null_ptr                            ! the GPU's tables
+  end type
+
+  ! The generic interface handles step 6 for every order.
   interface solidangle_evaluate_solid_angle_integral_fast_r64
+    module procedure solidangle_evaluate_solid_angle_integral_fast_r64
     module procedure solidangle16_evaluate_solid_angle_integral_fast_r64, solidangle8_evaluate_solid_angle_integral_fast_r64, &
          solidangle4_evaluate_solid_angle_integral_fast_r64
   end interface
@@ -690,5 +705,127 @@ contains
         end do
       end do
     end subroutine
+  end subroutine
+
+  ! Step 6: the solid angle of each patch at its near targets, with 2 pi for targets on the patch.
+  ! omega comes in the order of rfc: the near targets of patch p, one after another from local_start(p) on.
+  ! At order 4, where rfc is 0 to 3, weff1(k+1,:,:) gets int t^k/R dt, k=0:3, and weff3 and weff5 those of t^k/R^3 and t^k/R^5,
+  ! k=0:5 or 7, if ikernel needs them: step 7 takes them, and the sums here have that R.
+  subroutine solidangle_evaluate_solid_angle_integral_fast_r64(ikernel,ref,device,npatches,local_start,m,tx,self,hself,group, &
+      qhat,nr,edge,deriv,r_vert,rfc,troot,weff1,weff3,weff5,omega,info)
+    integer, intent(in) :: ikernel
+    type(solidangle_tables), intent(in) :: ref
+    integer, intent(in) :: device,npatches
+    integer(int64), intent(in) :: local_start(npatches+1),m   ! targets local_start(p) to local_start(p+1)-1 of patch p
+    real(real64), intent(in) :: tx(3,m)
+    logical, intent(in) :: self(m),hself(m)                  ! on the patch, and on this piece of it
+    integer, intent(in) :: group(m)                          ! 3 near the patch, 4 on it, the others are done
+    real(real64), intent(in) :: qhat(3,npatches)
+    integer, intent(in) :: nr
+    real(real64), intent(in) :: edge(3,nr,3,npatches),deriv(3,nr,3,npatches),r_vert(3,3,npatches)
+    integer(int64), intent(in) :: rfc(3,m)
+    complex(real64), intent(in) :: troot(3,m)
+    real(real64), intent(inout) :: weff1(ref%ng,3,m),weff3(ref%ng,3,m),weff5(ref%ng,3,m),omega(m)
+    integer, intent(out) :: info
+    integer(int64), parameter :: batch=256
+    integer, parameter :: nmoment(13)=[4,4,4,10,16, 4,4,4,10, 10,4,10,20] ! order 4: integrals with 1/R, 1/R^3 and 1/R^5
+    real(real64), parameter :: pi=acos(-1._real64)
+    real(real64) :: txc(3,batch+1),ends(3,2,3),q(3),y(3),dy(3),area(3),r
+    real(real64), allocatable :: w1(:,:,:)
+    complex(real64) :: z(3*batch)
+    integer(int64) :: at(batch+1),i,j,k,l,nt,g,e,n
+    integer :: p,a
+
+    if (device/=0) then                                      ! the GPU. No code yet: order 4
+      info=solidangle8_gpu_evaluate_solid_angle_integral_fast_r64(ref%nv,npatches,m,local_start,tx,group,edge,rfc,omega,ikernel, &
+          ref%gpu,self,troot)
+      return
+    end if
+    info=0
+    g=size(ref%tgl); a=ref%swap
+    if (ref%nv/=10) allocate(w1(g,3,batch))
+    do p=1,npatches
+      ends(:,1,:)=r_vert(:,[3,1,2],p)
+      ends(:,2,:)=r_vert(:,:,p)
+      ! The edges wind around the area vector int y x dy/2. Take qhat on its side.
+      area=0
+      do e=1,3
+        do i=1,g
+          y=edge(:,a+i,e,p)-r_vert(:,1,p)
+          dy=deriv(:,a+i,e,p)
+          area=area+ref%wgl(i)*[y(2)*dy(3)-y(3)*dy(2),y(3)*dy(1)-y(1)*dy(3),y(1)*dy(2)-y(2)*dy(1)]
+        end do
+      end do
+      q=sign(1._real64,dot_product(area,qhat(:,p)))*qhat(:,p)
+      j=local_start(p); k=j                                  ! k: where the next near target goes
+      do
+        nt=0
+        do while (j<local_start(p+1).and.nt<batch)
+          txc(:,nt+1)=tx(:,j); at(nt+1)=j                    ! it stays if it is near
+          nt=nt+merge(1,0,group(j)>=3)
+          j=j+1
+        end do
+        if (nt==0) exit
+        ! The weights of 1/R before the division by R, where rfc is 4: order 16 and 4 take them so. Order 8 takes those of
+        ! 1/|t-troot|, and order 4 its pairs one after the other, edge by edge.
+        do e=1,3
+          do i=1,nt
+            if (rfc(e,k+i-1)/=4.or.ref%nv==10) cycle
+            do n=1,g
+              r=max(1.e-60_real64,norm2(edge(:,a+n,e,p)-txc(:,i)))
+              if (ref%nv==36) r=r/abs(ref%tgl(n)-troot(e,k+i-1))
+              w1(n,e,i)=weff1(n,e,k+i-1)*r
+            end do
+          end do
+        end do
+        omega(k:k+nt-1)=0
+        select case (ref%nv)
+        case (136)
+          call solidangle16_evaluate_solid_angle_integral_fast_r64(nt,txc,g,3_int64,ref%nq,edge(1,1,1,p),deriv(1,1,1,p),ref%wparam, &
+              ends,q,ref%tgl,ref%wgl,ref%legmat,ref%transform_hi,ref%transform_lo,rfc(1,k),troot(1,k),omega(k),ssq_w1=w1)
+        case (36)
+          call solidangle8_evaluate_solid_angle_integral_fast_r64(nt,txc,g,3_int64,ref%nq,edge(1,1,1,p),deriv(1,1,1,p),ref%wparam, &
+              ends,q,ref%tgl,ref%wgl,ref%legmat,ref%transform_hi,ref%transform_lo,rfc(1,k),troot(1,k),omega(k),w1,weff1(1,1,k))
+        case default
+          order4: block
+            real(real64) :: x(3,5,3),dx(3,5,3),xt(5,3),w1(5,3*batch),moments(nmoment(ikernel),3,nt)
+            integer :: np
+
+            do e=1,3
+              do n=1,5
+                x(:,n,e)=edge(:,a+n,e,p); dx(:,n,e)=deriv(:,a+n,e,p)
+              end do
+            end do
+            l=0
+            do e=1,3
+              xt=transpose(x(:,:,e))
+              do i=1,nt
+                if (rfc(e,k+i-1)/=4) cycle
+                l=l+1
+                z(l)=troot(e,k+i-1)
+                w1(:,l)=weff1(:5,e,k+i-1)* &
+                    (sqrt((xt(:,1)-txc(1,i))**2+(xt(:,2)-txc(2,i))**2+(xt(:,3)-txc(3,i))**2)+1.e-60_real64)
+              end do
+            end do
+            call solidangle4_evaluate_solid_angle_integral_fast_r64(nt,txc,3_int64,x,dx,ends,q,ref%tgl,ref%wgl,ref%legmat, &
+                ref%transform_hi,ref%transform_lo,rfc(1,k),z,w1,omega(k),ref%nq,ref%uniform,moments)
+            np=merge(8,6,nmoment(ikernel)==20)
+            do i=1,nt
+              do e=1,3
+                if (rfc(e,k+i-1)==4) cycle
+                weff1(:4,e,k+i-1)=moments(:4,e,i)
+                if (nmoment(ikernel)>4) weff3(:np,e,k+i-1)=moments(5:4+np,e,i)
+                if (nmoment(ikernel)>10) weff5(:np,e,k+i-1)=moments(5+np:4+2*np,e,i)
+              end do
+            end do
+          end block order4
+        end select
+        ! A target on the patch is on one of its pieces, where omega is near -2 pi, and near 0 on the others.
+        do i=1,nt
+          if (self(at(i)).and.(hself(at(i)).or.omega(k+i-1)<-pi)) omega(k+i-1)=omega(k+i-1)+2*pi
+        end do
+        k=k+nt
+      end do
+    end do
   end subroutine
 end module solidangle

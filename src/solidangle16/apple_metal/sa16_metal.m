@@ -145,6 +145,7 @@ int sa16_metal_angle_r64(const sa16_metal_kernels *kernels, int patches, int ord
 {
     static const int layout[] = {SA16_METAL_ANGLE};
     if (patches == 0 && (order == 16 || order == 24)) return 0;
+    if (order == 8 || order == 4) return 3;
     const size_t one = sizeof(float), pair = 2 * one, p = (size_t)patches, n = (size_t)order, q = 29 * n;
     if (!kernels || patches < 0 || (order != 16 && order != 24) || !commands || !offsets || !tx || !tx_low || !sxbd ||
         !sxbd_low || !deriv || !weights || !ends || !ends_low || !gauge || !gl || !levels || !roots || !ias || !info ||
@@ -215,6 +216,7 @@ int sa16_metal_angle_r32(const sa16_metal_kernels *kernels, int patches, int ord
 {
     static const int layout[] = {SA16_METAL_ANGLE_R32};
     if (patches == 0 && (order == 16 || order == 24)) return 0;
+    if (order == 8 || order == 4) return 3;
     const size_t one = sizeof(float), p = (size_t)patches, n = (size_t)order, q = 29 * n;
     if (!kernels || patches < 0 || (order != 16 && order != 24) || !commands || !offsets || !tx || !sxbd || !deriv ||
         !weights || !ends || !gauge || !gl || !wgl || !leg || !levels || !roots || !ias || !info || ias == info ||

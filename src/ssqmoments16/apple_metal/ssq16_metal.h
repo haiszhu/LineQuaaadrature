@@ -12,8 +12,8 @@ extern "C" {
  * MTLCommandBuffer. Metal has no double: in the _r64 call every FP64 value x
  * is two floats, high = (float)x then low = (float)(x - high), about 48 bits.
  * The _r32 call has FP32 inputs and outputs, as on CUDA. Every call returns
- * 0, 1 for an invalid argument, or 2 when the device cannot compile the
- * kernels. */
+ * 0, 1 for an invalid argument, 2 when the device cannot compile the
+ * kernels, or 3 for orders 8 and 4, which are not written yet. */
 
 /* The compiled kernels, bound to one device. Blocking. */
 typedef struct ssq16_metal_kernels ssq16_metal_kernels;

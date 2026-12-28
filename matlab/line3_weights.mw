@@ -1,0 +1,51 @@
+$ void pg_gpu_reserve(double bytes, int64_t *address);
+$ int linepot_line3weights_uniform_refinement_r64_mex_();
+$ int linepot_build_ssq_weights_r64_mex_();
+
+@function [rfc,troot,weff1,weff3,weff5,correction] = linepot_build_ssq_weights_r64_mex(ikernel,ref,device,npatches,local_start,m,tx,group,nr,edge)
+% Step 5: the root of each target and edge, the level rfc, and the weights where rfc is 4.
+% CPU: written. GPU: orders 16 and 8 on Metal. No code yet for order 4, nor for the Laplace DLPnn.
+persistent told
+address = ref.linepot; npatches1 = npatches+1; samples = 3*nr*npatches; roots = 3*m;
+if isscalar(tx)   % on the GPU: every array is an address
+  most = m*(ref.nfit(ikernel,2) ~= 1); bytes = 12*most;   % 1: the step makes its arrays
+# pg_gpu_reserve(double bytes, output int64_t[1] rfc);
+  bytes = 36*most;
+# pg_gpu_reserve(double bytes, output int64_t[1] troot);
+  bytes = 96*most;
+# pg_gpu_reserve(double bytes, output int64_t[1] weff1);
+  bytes = 288*most*any(ikernel == [4 9]);
+# pg_gpu_reserve(double bytes, output int64_t[1] weff3);
+  weff5 = weff3; correction = weff3;   % not used
+# linepot_build_ssq_weights_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int64_t local_start, int64_t[1] m, int64_t tx, int64_t group, int[1] nr, int64_t edge, int64_t rfc, int64_t troot, int64_t weff1, int64_t weff3, int64_t weff5, int64_t correction, output int[1] info);
+else
+  ng = ref.ng; ncorr = ref.ncorr;
+  rfc = zeros(3,m); troot = complex(zeros(3,m)); weff1 = zeros(ng,roots); weff3 = zeros(ng,roots); weff5 = zeros(ng,roots); correction = complex(zeros(ncorr,roots));
+  if device ~= 0, info = -3; else
+# linepot_build_ssq_weights_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int64_t[npatches1] local_start, int64_t[1] m, double[3,m] tx, int[m] group, int[1] nr, double[3,samples] edge, inout int64_t[3,m] rfc, inout dcomplex[3,m] troot, inout double[ng,roots] weff1, inout double[ng,roots] weff3, inout double[ng,roots] weff5, inout dcomplex[ncorr,roots] correction, output int[1] info);
+  end
+  weff1 = reshape(weff1,ng,3,m); weff3 = reshape(weff3,ng,3,m); weff5 = reshape(weff5,ng,3,m); correction = reshape(correction,ncorr,3,m);
+end
+if info == -3, text = sprintf('linepot_build_ssq_weights_r64: not written yet for ikernel %d, nv %d, device %d',ikernel,ref.nv,device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end
+elseif info ~= 0, error('rrq:info','linepot_build_ssq_weights_r64: info = %d',info); end
+end
+
+@function [weff1,weff3,weff5] = linepot_line3weights_uniform_refinement_r64_mex(ikernel,ref,device,npatches,local_start,m,tx,group,nr,edge,rfc,weff1,weff3,weff5)
+% Step 5: the weights where rfc is 0 to 3.
+% CPU: written. GPU: orders 16 and 8 on Metal. No code yet for order 4, nor for the Laplace DLPnn.
+persistent told
+address = ref.linepot; npatches1 = npatches+1; samples = 3*nr*npatches; roots = 3*m;
+if isscalar(tx)   % on the GPU: every array is an address
+# linepot_line3weights_uniform_refinement_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int64_t local_start, int64_t[1] m, int64_t tx, int64_t group, int[1] nr, int64_t edge, int64_t rfc, int64_t weff1, int64_t weff3, int64_t weff5, output int[1] info);
+else
+  ng = ref.ng;
+  if device ~= 0, info = -3; else
+# linepot_line3weights_uniform_refinement_r64_mex_(int[1] ikernel, int64_t[1] address, int[1] device, int[1] npatches, int64_t[npatches1] local_start, int64_t[1] m, double[3,m] tx, int[m] group, int[1] nr, double[3,samples] edge, int64_t[3,m] rfc, inout double[ng,roots] weff1, inout double[ng,roots] weff3, inout double[ng,roots] weff5, output int[1] info);
+  end
+  weff1 = reshape(weff1,ng,3,m); weff3 = reshape(weff3,ng,3,m); weff5 = reshape(weff5,ng,3,m);
+end
+if info == -3, text = sprintf('linepot_line3weights_uniform_refinement_r64: not written yet for ikernel %d, nv %d, device %d',ikernel,ref.nv,device);
+  if ~any(strcmp(told,text)), told{end+1} = text; disp(text), end
+elseif info ~= 0, error('rrq:info','linepot_line3weights_uniform_refinement_r64: info = %d',info); end
+end

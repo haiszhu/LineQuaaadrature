@@ -5,6 +5,31 @@ module linepot8_kernels_mod
   public
 
   interface
+    ! Step 5 on a GPU, where each array is an address on the device: linux_cuda/weights_vr8.cu in FP64, and
+    ! apple_metal/linepot_vr8.m in FP32. They return -3 where there is no code yet, as at order 4. The first one's arguments
+    ! from ikernel on are for Metal only: CUDA has them in edge and rfc. linux_cuda/weights_vr16.cu and
+    ! apple_metal/linepot_vr16.m have order 16.
+    integer(c_int) function linepot8_gpu_build_ssq_weights_r64(power,nv,npatches,m,local_start,tx,group,edge,rfc,ikernel, &
+         tables,troot,weff1,weff3) bind(C)
+      use iso_c_binding, only: c_int,c_int64_t,c_double,c_double_complex,c_ptr
+      integer(c_int), intent(in) :: power,nv,npatches,group(*)
+      integer(c_int64_t), intent(in) :: m,local_start(*)
+      real(c_double), intent(in) :: tx(*),edge(*)
+      integer(c_int64_t), intent(inout) :: rfc(*)
+      integer(c_int), intent(in) :: ikernel
+      type(c_ptr), value :: tables
+      complex(c_double_complex), intent(inout) :: troot(*)
+      real(c_double), intent(inout) :: weff1(*),weff3(*)
+    end function
+    integer(c_int) function linepot8_gpu_line3weights_uniform_refinement_r64(nv,m,local_start,tx,group,edge,rfc,weff1,weff3, &
+         ikernel,tables) bind(C)
+      use iso_c_binding, only: c_int,c_int64_t,c_double,c_ptr
+      integer(c_int), intent(in) :: nv,group(*),ikernel
+      integer(c_int64_t), intent(in) :: m,local_start(*),rfc(*)
+      real(c_double), intent(in) :: tx(*),edge(*)
+      real(c_double), intent(inout) :: weff1(*),weff3(*)
+      type(c_ptr), value :: tables
+    end function
     integer(c_int) function ssq_gl8(m,tx,sx,edges,nq,rho,tgl,hi,ifconv,rfc,troot,e1,powers,c,lambda) &
          bind(C,name='linepot16_ssq_gl8_r64')
       use iso_c_binding, only: c_int,c_int64_t,c_double,c_double_complex

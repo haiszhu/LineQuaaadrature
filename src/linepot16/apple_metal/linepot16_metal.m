@@ -81,6 +81,7 @@ static int uniform(const linepot16_metal_kernels *kernels, int precision, int pa
 {
     static const int layouts[2][2] = {{LINEPOT16_METAL_UNIFORM}, {LINEPOT16_METAL_UNIFORM_R32}};
     if (patches == 0 && (order == 16 || order == 24)) return 0;
+    if (order == 8 || order == 4) return 3;
     const size_t q = 29 * (size_t)order, scalar = (precision ? 1 : 2) * sizeof(float);
     if (!kernels || patches < 0 || (order != 16 && order != 24) || !commands || !offsets || !tx || !sxbd ||
         !wparam || !p || !levels || !w1 || !w3 || w1 == w3 || (fifth && (!w5 || w5 == w1 || w5 == w3)) ||

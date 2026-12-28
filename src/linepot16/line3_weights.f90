@@ -13,30 +13,53 @@
 !                with nodal weights lambda_p (ssqmoments16), so that w_p = lambda_p |t-z|^p. Or lambda_1 serves every
 !                power, and correction returns what it misses of the higher ones.
 ! linepot_build_ssq_weights_r64 takes steps 1, 2 and 4, and linepot_line3weights_uniform_refinement_r64 step 3. An order's
-! own arguments pick its version. Order 4 has no step 3 here: solidangle16 sums its levels together with the solid angle.
+! own arguments pick its version. At order 4 step 3 gives the integrals of t^k
+! over the powers of R, k = 0 to 7, in place of weights at the nodes.
 !
 ! The tuned kernels are tried first and return 0 when they did the work; the code here is what they compute, and runs
 ! where they decline.
 module linepot_line_weights_mod
   use iso_fortran_env, only: int32, int64, real64
   use ieee_arithmetic, only: ieee_value, ieee_quiet_nan
-  use iso_c_binding, only: c_int
+  use iso_c_binding, only: c_int, c_ptr, c_null_ptr
   use rootfinder, only: line_quad_l4_screen_r64, line_quad_l4_refine_r64
   use line_ssq_moments, only: rsqrt_pow_integrals_r64, rsqrt_pow_integrals_apply_gl_transform_r64, &
       rsqrt_pow_remainder_moments_r64
   use ssqmoments16_kernels_mod, only: single_weights
   use linepot16_kernels_mod, only: uniform_weights, polish_roots, ssq_scale
-  use linepot8_kernels_mod, only: ssq_gl8, line3_uniform_gl8
+  use linepot8_kernels_mod, only: ssq_gl8, line3_uniform_gl8, linepot8_gpu_build_ssq_weights_r64, &
+      linepot8_gpu_line3weights_uniform_refinement_r64
   use linepot4_kernels_mod, only: levels_gl4
   implicit none
   private
   public :: linepot_line3weights_uniform_refinement_r64, linepot_build_ssq_weights_r64
   public :: linepot8_build_ssq_weights_r64      ! for a caller with a flat correction, which the shared name cannot match
 
+  ! The tables for one order are set by rrq_reference_r64. The nr samples of an edge are nroot nodes that
+  ! give the root, then at swap+1 the nodes tgl, and at level+1 those of the four levels one after another. At orders 16 and 8 all
+  ! three start at the first sample. Order 4 ends with the nodes tgl: refine takes them to the levels in step 5, where a target
+  ! needs one. The ng weights of an edge go with the nodes tgl. Those of rfc=0:3 at order 4 are instead the integrals of t^k over
+  ! a power of R, k=0:7: powers holds t^2k+t^(2k+1), k=0:3, at the nodes of the levels, and the same with a minus in column 7-k.
+  ! Column 7-k is column k at -t, as in refine of the other orders, and the tuned kernels use that.
+  type, public :: linepot_tables
+    integer :: nv=0                                          ! nodes of a patch, 136, 36 or 10 for order 16, 8 or 4
+    integer :: nr=0,ng=0,ncorr=0                             ! samples, weights and corrections of an edge
+    integer :: nroot=0,swap=0,level=0
+    integer :: power(13)=0                                   ! the highest p of 1/R^p, for each ikernel
+    integer(int64) :: nq(4)=0
+    real(real64), pointer, contiguous :: tgl(:)=>null(),wgl(:)=>null(),legmat(:,:)=>null()
+    real(real64), pointer, contiguous :: transform_hi(:,:)=>null(),transform_lo(:,:)=>null()
+    real(real64), pointer, contiguous :: wparam(:)=>null(),refine(:,:)=>null()
+    type(c_ptr) :: gpu=c_null_ptr                            ! the GPU's tables
+  end type
+
+  ! The generic interface handles step 5 for every order.
   interface linepot_line3weights_uniform_refinement_r64
+    module procedure linepot_line3weights_uniform_refinement_r64
     module procedure linepot16_line3weights_uniform_refinement_r64, linepot8_line3weights_uniform_refinement_r64
   end interface
   interface linepot_build_ssq_weights_r64
+    module procedure linepot_build_ssq_weights_r64
     module procedure linepot16_build_ssq_weights_r64, linepot8_build_ssq_weights_r64, linepot4_build_ssq_weights_r64
   end interface
 
@@ -721,5 +744,145 @@ contains
       end do
       if (used>0) call swap_weights(used,roots4,weights4,correction4)
     end subroutine
+  end subroutine
+
+  ! Step 5: the root of each target and edge, the level rfc, and the weights where rfc is 4. The near targets of patch p, those of
+  ! group 3 and 4, come one after another in rfc to correction, from local_start(p) on, in the order they have in tx.
+  subroutine linepot_build_ssq_weights_r64(ikernel,ref,device,npatches,local_start,m,tx,group,nr,edge, &
+      rfc,troot,weff1,weff3,weff5,correction,info)
+    integer, intent(in) :: ikernel
+    type(linepot_tables), intent(in) :: ref
+    integer, intent(in) :: device,npatches
+    integer(int64), intent(in) :: local_start(npatches+1),m   ! targets local_start(p) to local_start(p+1)-1 of patch p
+    real(real64), intent(in) :: tx(3,m)
+    integer, intent(in) :: group(m)                          ! 3 near the patch, 4 on it, the others are done
+    integer, intent(in) :: nr
+    real(real64), intent(in) :: edge(3,nr,3,npatches)
+    integer(int64), intent(inout) :: rfc(3,m)
+    complex(real64), intent(inout) :: troot(3,m)
+    real(real64), intent(inout) :: weff1(ref%ng,3,m),weff3(ref%ng,3,m),weff5(ref%ng,3,m)
+    complex(real64), intent(inout) :: correction(ref%ncorr,3,m)
+    integer, intent(out) :: info
+    integer(int64), parameter :: batch=256
+    real(real64), allocatable :: w1(:,:,:),w3(:,:,:),w5(:,:,:)
+    complex(real64), allocatable :: c(:,:,:)
+    real(real64) :: txc(3,batch+1)
+    integer(int64) :: i,j,k,l,nt,g,e,n
+    integer :: p,depth,power
+
+    if (device/=0) then                                      ! the GPU. No code yet: order 4
+      info=linepot8_gpu_build_ssq_weights_r64(ref%power(ikernel),ref%nv,npatches,m,local_start,tx,group,edge,rfc,ikernel, &
+          ref%gpu,troot,weff1,weff3)
+      return
+    end if
+    info=0
+    g=size(ref%tgl); power=ref%power(ikernel); depth=(power-1)/2
+    if (ref%nv/=10) allocate(w1(g,3,batch),w3(g,3,batch),w5(g,3,batch))
+    if (ref%nv==36.or.(ref%nv==136.and.depth>0)) allocate(c(depth,3,batch))
+    do p=1,npatches
+      j=local_start(p); k=j                                  ! k: where the next near target goes
+      do
+        nt=0
+        do while (j<local_start(p+1).and.nt<batch)
+          txc(:,nt+1)=tx(:,j)                                ! it stays if it is near
+          nt=nt+merge(1,0,group(j)>=3)
+          j=j+1
+        end do
+        if (nt==0) exit
+        associate(base=>edge(:,:ref%nroot,:,p))
+        select case (ref%nv)
+        case (136)
+          call linepot16_build_ssq_weights_r64(nt,txc,g,3_int64,ref%nq,base,ref%tgl,ref%legmat,ref%transform_hi,ref%transform_lo, &
+              rfc(1,k),troot(1,k),w1,w3,w5,weff1(1,1,k),weff3(1,1,k),weff5(1,1,k),max_power=power,correction=c(:,:,:nt))
+          ! A target on a node of the edge still has the finite weights w1.
+          where (.not.weff1(:,:,k:k+nt-1)<=huge(1._real64).and.spread(rfc(:,k:k+nt-1),1,ref%ng)==4) &
+              weff1(:,:,k:k+nt-1)=1.e60_real64*w1(:,:,:nt)
+        case (36)
+          call linepot8_build_ssq_weights_r64(nt,txc,g,3_int64,ref%nq,base,ref%tgl,ref%legmat,ref%transform_hi,ref%transform_lo, &
+              rfc(1,k),troot(1,k),w1,weff1(1,1,k),max_power=power,correction=c(:,:,:nt))
+        case default
+          ! Order 4 returns the pairs with rfc=4 alone, edge by edge, each edge's targets in order.
+          order4: block
+            real(real64) :: w1(5,3*nt),w3(5,3*nt),w5(5,3*nt),x(5,3),r(5)
+            complex(real64) :: z(3*nt),c(depth,3,nt)
+
+            call linepot4_build_ssq_weights_r64(nt,txc,3_int64,base,ref%legmat,1.e-9_real64,g,ref%tgl,ref%wgl,ref%transform_hi, &
+                ref%transform_lo,rfc(1,k),z,w1,w3,w5,c,ref%nq)
+            l=0
+            do e=1,3
+              do n=1,5
+                x(n,:)=edge(:,ref%swap+n,e,p)
+              end do
+              do i=k,k+nt-1
+                troot(e,i)=0
+                if (rfc(e,i)/=4) cycle
+                l=l+1
+                troot(e,i)=z(l)
+                r=sqrt((x(:,1)-txc(1,i-k+1))**2+(x(:,2)-txc(2,i-k+1))**2+(x(:,3)-txc(3,i-k+1))**2)
+                weff1(:5,e,i)=w1(:,l)/(r+1.e-60_real64)
+                do n=1,depth
+                  correction(n,e,i)=c(n,mod(l-1,3_int64)+1,(l-1)/3+1)
+                end do
+              end do
+            end do
+          end block order4
+        end select
+        end associate
+        if (depth>0.and.ref%nv/=10) correction(:depth,:,k:k+nt-1)=c(:,:,:nt)
+        k=k+nt
+      end do
+    end do
+  end subroutine
+
+  ! Step 5: the weights where rfc is 0 to 3, on that level's nodes.
+  subroutine linepot_line3weights_uniform_refinement_r64(ikernel,ref,device,npatches,local_start,m,tx,group,nr,edge,rfc, &
+      weff1,weff3,weff5,info)
+    integer, intent(in) :: ikernel
+    type(linepot_tables), intent(in) :: ref
+    integer, intent(in) :: device,npatches
+    integer(int64), intent(in) :: local_start(npatches+1),m   ! targets local_start(p) to local_start(p+1)-1 of patch p
+    real(real64), intent(in) :: tx(3,m)
+    integer, intent(in) :: group(m)                          ! 3 near the patch, 4 on it, the others are done
+    integer, intent(in) :: nr
+    real(real64), intent(in) :: edge(3,nr,3,npatches)
+    integer(int64), intent(in) :: rfc(3,m)
+    real(real64), intent(inout) :: weff1(ref%ng,3,m),weff3(ref%ng,3,m),weff5(ref%ng,3,m)
+    integer, intent(out) :: info
+    integer(int64), parameter :: batch=256
+    real(real64), allocatable :: w1(:,:,:),w3(:,:,:),w5(:,:,:)
+    real(real64) :: txc(3,batch+1)
+    integer(int64) :: j,k,nt,g
+    integer :: p,power
+
+    if (device/=0) then                                      ! the GPU. No code yet: order 4
+      info=linepot8_gpu_line3weights_uniform_refinement_r64(ref%nv,m,local_start,tx,group,edge,rfc,weff1,weff3,ikernel,ref%gpu)
+      return
+    end if
+    info=0
+    if (ref%nv==10) return                                   ! order 4: step 6 makes them, from the R of the solid angle
+    g=ref%ng; power=ref%power(ikernel)
+    if (ref%nv==136) allocate(w1(g,3,batch),w3(g,3,batch),w5(g,3,batch))
+    do p=1,npatches
+      j=local_start(p); k=j
+      do
+        nt=0
+        do while (j<local_start(p+1).and.nt<batch)
+          txc(:,nt+1)=tx(:,j)                                ! it stays if it is near
+          nt=nt+merge(1,0,group(j)>=3)
+          j=j+1
+        end do
+        if (nt==0) exit
+        select case (ref%nv)
+        case (136)
+          call linepot16_line3weights_uniform_refinement_r64(nt,txc,g,3_int64,rfc(1,k),ref%nq,edge(:,:ref%nroot,:,p), &
+              edge(1,1,1,p), &
+              ref%wparam,ref%refine,w1,w3,w5,weff1(1,1,k),weff3(1,1,k),weff5(1,1,k),max_power=power)
+        case (36)
+          call linepot8_line3weights_uniform_refinement_r64(nt,txc,g,3_int64,rfc(1,k),ref%nq,edge(1,1,1,p), &
+              ref%wparam,ref%refine,weff1(1,1,k),weff3(1,1,k),weff5(1,1,k),max_power=power)
+        end select
+        k=k+nt
+      end do
+    end do
   end subroutine
 end module
