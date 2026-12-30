@@ -45,7 +45,6 @@ contains
   ! swap must include the real roots beyond an endpoint.
   subroutine linepot_lap3ddlp_line_weights_r64(m,order,tx,edge,local_deriv,rot,alpha,t,lambda,swap,root,correction, &
                                                  w1,w3,w5,w,gradomega,hessomega,info)
-    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     integer(int64), intent(in) :: m
     integer, intent(in) :: order
     real(r64), intent(in) :: tx(3,m), local_deriv(3,3*gl), rot(3,3), alpha, t(gl), lambda(gl)
@@ -103,8 +102,7 @@ contains
         bb=sum(b*b)
         if (.not.(bb>0.and.real(hz,r64)>0)) return
         a=a-b*(sum(a*b)/bb)
-        aa=sum(a*a)
-        if (.not.(aa>0.and.ieee_is_finite(aa))) return
+        aa=max(sum(a*a),1.e-32_r64*bb)
         info=0
         hz=hz*alpha**2
         rz=alpha*matmul(rot,cmplx(a*sqrt(bb/aa),b,r64))
@@ -279,7 +277,6 @@ contains
   ! t holds the nodes of one edge, GL16 or GL24.
   subroutine linepot16_lap3ddlpn_edge_weights_r64(m,tx,edge,deriv,rot,alpha,t,lambda,swap,root,correction, &
                                                  w1,w3,w5,gradomega,ssq_id,ssq_weights,ssq_linear,info)
-    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     integer(int64), intent(in) :: m
     real(r64), intent(in) :: tx(3,m), rot(3,3), alpha, t(:), lambda(size(t))
     real(r64), contiguous, intent(in) :: edge(:,:,:), deriv(:,:,:)
@@ -353,8 +350,7 @@ contains
         info=-1
         if (.not.(bb>0.and.real(hz,r64)>0)) return
         a=a-b*(sum(a*b)/bb)
-        aa=sum(a*a)
-        if (.not.(aa>0.and.ieee_is_finite(aa))) return
+        aa=max(sum(a*a),1.e-32_r64*bb)
         info=0
         rz=alpha*matmul(rot,cmplx(a*sqrt(bb/aa),b,r64))
         dz=alpha*matmul(rot,dz)

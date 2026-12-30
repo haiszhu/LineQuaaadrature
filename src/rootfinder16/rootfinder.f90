@@ -71,6 +71,9 @@ contains
   subroutine line_quad_root_refine_r64(xhat, yhat, zhat, n, x0, y0, z0, tinit, troot, ifconv)
     ! Complex root refinement: find t* such that |r(t*) - r0|^2 = 0 in complex plane.
     ! Uses Newton (20 iter) then Muller (20 iter) with complex Legendre evaluations.
+    ! A Newton step solves F + 2 r.r' dt + r'.r' dt^2 = 0, as order 8's does: where a
+    ! target is in line with a straight edge the two roots of F meet, and the plain step
+    ! only halves the error. t keeps the sign of Im tinit, and |Im t| >= 1e-15.
     !
     ! Implementation note (perf): the Newton/Muller hot loops use the FUSED
     ! scalar 3-term Legendre recurrence pattern from the legacy rootfinder()
@@ -88,7 +91,7 @@ contains
     complex(8), intent(out) :: troot
     integer(8), intent(out) :: ifconv
     complex(8) :: t, tp, tpp, dt
-    real(r64) :: dx0, dy0, dz0
+    real(r64) :: dx0, dy0, dz0, bow
     complex(8) :: cx, cy, cz, cxp, cyp, czp
     complex(8) :: F, Fprime, Fp, Fpp
     complex(8) :: q, A, B, C, d1, d2
@@ -109,13 +112,21 @@ contains
     dx0 = xhat(1) - x0
     dy0 = yhat(1) - y0
     dz0 = zhat(1) - z0
-    t      = tinit
+    t      = cmplx(real(tinit,r64), sign(max(abs(aimag(tinit)),1.e-15_r64),aimag(tinit)), kind=8)
     troot  = tinit
     ifconv = 0_8
     Fp     = cmplx(0.0_r64, 0.0_r64, kind=8)
     tp     = t
     tpp    = t
     Fpp    = cmplx(0.0_r64, 0.0_r64, kind=8)
+
+    ! bow bounds |r''|/(2|r'|) on |t| < 1. The quadratic leaves out bow |dt|^2 (1+2|dt|/|Im t|).
+    ! The first step never ends the search: over a large dt it leaves rounding.
+    bow = 0
+    do ell = 2, n - 1
+      bow = bow + (ell-1)*ell*(ell+1)*(ell+2)/16.0_r64*sqrt(xhat(ell+1)**2+yhat(ell+1)**2+zhat(ell+1)**2)
+    end do
+    bow = bow/sqrt(xhat(2)**2+yhat(2)**2+zhat(2)**2)
 
     ! ---------------- Newton ----------------
     do iter = 1, 20
@@ -140,11 +151,15 @@ contains
         end do
       end if
       F      = cx*cx + cy*cy + cz*cz
-      Fprime = 2.0_r64*(cx*cxp + cy*cyp + cz*czp)
-      dt     = -F / Fprime
+      Fprime = cx*cxp + cy*cyp + cz*czp
+      q      = sqrt(Fprime*Fprime - F*(cxp*cxp + cyp*cyp + czp*czp))
+      q      = cmplx(real(q,r64), sign(max(abs(aimag(q)),1.e-30_r64),aimag(q)), kind=8)
+      if (aimag(q)*aimag(t) < 0) q = -q
+      dt     = -F / (Fprime + q)
       tpp = tp;  Fpp = Fp;  Fp = F;  tp = t
       t   = t + dt
-      if (abs(dt) < tol) then
+      t   = cmplx(real(t,r64), sign(max(abs(aimag(t)),1.e-15_r64),aimag(tinit)), kind=8)
+      if (abs(dt) < tol .or. (iter > 1 .and. bow*abs(dt)**2*(1+2*abs(dt)/abs(aimag(t))) < tol)) then
         ifconv = 1_8
         troot  = t
         return
@@ -368,9 +383,12 @@ contains
         tuned=refine_edge(nc,coeff(:,:,edge),count,pairs,tx,edges,edge-1,tinit,troot,ifconv)==0
         do i=1,count
           j=pairs(i)+1
-          if (tuned.and.ifconv(edge,j)==1) cycle
-          call line_quad_root_refine_r64(coeff(:,1,edge),coeff(:,2,edge),coeff(:,3,edge),nc, &
+          if (.not.(tuned.and.ifconv(edge,j)==1)) &
+            call line_quad_root_refine_r64(coeff(:,1,edge),coeff(:,2,edge),coeff(:,3,edge),nc, &
                tx(1,j),tx(2,j),tx(3,j),tinit(edge,j),troot(edge,j),ifconv(edge,j))
+          ! |Im(troot)| at 1e-15 or more, as at orders 8 and 4.
+          troot(edge,j)=cmplx(real(troot(edge,j),r64),sign(max(abs(aimag(troot(edge,j))),1.e-15_r64), &
+               aimag(troot(edge,j))),kind=r64)
         end do
       end do
     end do
@@ -512,11 +530,10 @@ contains
     ! starts from the root of the edge's linear part, whose imaginary part is
     ! positive, and stops once a step is below tol. Next to an edge the tuned
     ! kernel makes the error small against Im(troot) too, and keeps
-    ! |Im(troot)| at 1e-13 or more. ifconv is 1 where the pair converged.
-    ! Pairs the kernel leaves, and every pair where there is none, take
-    ! line_quad_root_refine_r64 with its 1e-15.
+    ! |Im(troot)| at 1e-15 or more. ifconv is 1 where the pair converged.
+    ! Where there is no kernel, line_quad_root_refine_r64 does every pair, with its 1e-15.
     integer(int64), intent(in) :: m,edges
-    real(r64), intent(in) :: tx(3,m),coeff(4,3,edges),tol
+    real(r64), intent(in) :: tx(3,m),coeff(8,3,edges),tol
     complex(r64), intent(out) :: troot(edges,m)
     integer(int64), intent(out) :: ifconv(edges,m)
     real(r64) :: offset(3),slope2,along
@@ -530,7 +547,7 @@ contains
         offset=tx(:,j)-coeff(1,:,e)
         slope2=sum(coeff(2,:,e)**2)
         along=dot_product(offset,coeff(2,:,e))/slope2
-        call line_quad_root_refine_r64(coeff(:,1,e),coeff(:,2,e),coeff(:,3,e),4_int64,tx(1,j),tx(2,j),tx(3,j), &
+        call line_quad_root_refine_r64(coeff(:,1,e),coeff(:,2,e),coeff(:,3,e),8_int64,tx(1,j),tx(2,j),tx(3,j), &
              cmplx(along,sqrt(max(0._r64,sum(offset**2)/slope2-along**2)),kind=r64),troot(e,j),ifconv(e,j))
       end do
     end do

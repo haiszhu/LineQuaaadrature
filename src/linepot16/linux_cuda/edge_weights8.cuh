@@ -79,6 +79,12 @@ template<class T,Tensor kernel> __device__ __noinline__ void tensor_weights(cons
         Complex<T> u[12],du[6];
         if(swap) {
             root_values(gl,bary,e.z[k],r,r2,all,s);
+            // Restore r(z).r(z) = 0: the real part at right angles to the imaginary one, and as long
+            T ab=0,bb=0,aa=0;
+            for(int c=0;c<3;++c) { ab+=s.r[c].re*s.r[c].im; bb+=s.r[c].im*s.r[c].im; }
+            for(int c=0;c<3;++c) { s.r[c].re-=ab/bb*s.r[c].im; aa+=s.r[c].re*s.r[c].re; }
+            for(int c=0;c<3;++c) s.r[c].re*=sqrt(bb/fmax(aa,(sizeof(T)==8 ? T(1e-32):T(1e-14))*bb));
+            if constexpr(kernel==Tensor::sto3dslpn || all) s.r[3]=scale(a[0],s.r[0])+scale(a[1],s.r[1])+scale(a[2],s.r[2]);
             const T iz=1/e.z[k].im;
             const Complex<T> h1=inverse(s.h),h3=power32(h1),c3=scale(iz,e.k3[k]*h3);
             if constexpr(kernel==Tensor::lap3ddlpn) for(int c=0;c<3;++c) u[c]=c3*s.r[c];

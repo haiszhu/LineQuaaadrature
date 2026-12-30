@@ -14,11 +14,12 @@
  * feeds both sums. Unroll the 12 coefficients used for L4 self roots
  * and the 16 used for all-level distance roots.
  *
- * Stop rule. After a step dt, the next Newton step is about |C| |dt|^2, with
- * C = F''/(2F') ~ (c'.c')/(2 c.c'). A lane stops when |dt| < tol or when
- * 4 |C| |dt|^2 < tol. Either way the root is within about tol of the next
- * iterate, as with the scalar solver's |dt| < tol, but the second test saves
- * the series evaluation that only confirms a tiny step. A lane that has not
+ * A step solves F + 2G dt + H dt^2 = 0 with F = c.c, G = c.c' and H = c'.c': dt = -F/(G+q), q^2 = G^2-FH, with
+ * Im q on the side of Im t. In line with a straight edge the two roots of F meet, G is 0 there and the plain
+ * step -F/(2G) only halves the error. |Im t| stays at 1e-15 or more, on the side of the seed.
+ *
+ * Stop rule. The quadratic leaves out bow |dt|^2 (1+2|dt|/|Im t|), where bow bounds |r''|/(2|r'|) on |t| < 1. A
+ * lane stops when |dt| < tol or, but not at its first step, when that is below tol. A lane that has not
  * stopped after MAX_ITER steps, or whose Newton denominator is not a normal
  * finite number, returns flag 0. The caller then reruns that pair with the
  * scalar Newton and Muller solver.
@@ -26,6 +27,7 @@
 #include <arm_neon.h>
 #include <complex.h>
 #include <float.h>
+#include <math.h>
 #include <stdint.h>
 
 enum { VECTORS = 2, LANES = 2*VECTORS, MAX_COEFF = 24, MAX_ITER = 20 };
@@ -111,15 +113,19 @@ int rootfinder16_refine_edge_r64(int64_t nc, const double *coef, int64_t count,
     const double tol = 1e-15;
     monic_series s;
     prepare(nc, coef, &s);
+    double bow = 0;
+    for (int64_t k = 2; k < nc; ++k)
+        bow += (k - 1.0)*k*(k + 1)*(k + 2)/16*sqrt(coef[k]*coef[k] + coef[nc + k]*coef[nc + k] + coef[2*nc + k]*coef[2*nc + k]);
+    bow /= sqrt(coef[1]*coef[1] + coef[nc + 1]*coef[nc + 1] + coef[2*nc + 1]*coef[2*nc + 1]);
 
     /* Idle lanes hold a harmless point and are never written back. */
-    float64x2_t tr[VECTORS], ti[VECTORS], x0[VECTORS], y0[VECTORS], z0[VECTORS];
+    float64x2_t tr[VECTORS], ti[VECTORS], side[VECTORS], x0[VECTORS], y0[VECTORS], z0[VECTORS];
     int64_t slot[LANES];
     int iters[LANES];
     int64_t next = 0, active = 0;
     for (int v = 0; v < VECTORS; ++v) {
         tr[v] = vdupq_n_f64(0);
-        ti[v] = vdupq_n_f64(1);
+        ti[v] = side[v] = vdupq_n_f64(1);
         x0[v] = y0[v] = z0[v] = vdupq_n_f64(0);
     }
     for (int l = 0; l < LANES; ++l) {
@@ -130,7 +136,8 @@ int rootfinder16_refine_edge_r64(int64_t nc, const double *coef, int64_t count,
             const double _Complex t = tinit[edge + edges*j];
             const int v = l >> 1, lane = l & 1;
             tr[v] = set_lane(tr[v], lane, creal(t));
-            ti[v] = set_lane(ti[v], lane, cimag(t));
+            side[v] = set_lane(side[v], lane, copysign(1, cimag(t)));
+            ti[v] = set_lane(ti[v], lane, copysign(fmax(fabs(cimag(t)), 1e-15), cimag(t)));
             x0[v] = set_lane(x0[v], lane, tx[3*j]);
             y0[v] = set_lane(y0[v], lane, tx[3*j + 1]);
             z0[v] = set_lane(z0[v], lane, tx[3*j + 2]);
@@ -193,25 +200,36 @@ int rootfinder16_refine_edge_r64(int64_t nc, const double *coef, int64_t count,
             float64x2_t gi = vfmaq_f64(vmulq_f64(ar, xpi[v]), ai, xpr[v]);
             gi = vfmaq_f64(vfmaq_f64(gi, br, ypi[v]), bi, ypr[v]);
             gi = vfmaq_f64(vfmaq_f64(gi, cr, zpi[v]), ci, zpr[v]);
-            /* dt = -F/(2G) = -F conj(G) / (2 |G|^2) */
-            const float64x2_t den = vfmaq_f64(vmulq_f64(gr, gr), gi, gi);
-            const float64x2_t scale = vdivq_f64(vdupq_n_f64(-0.5), den);
-            const float64x2_t dtr = vmulq_f64(vfmaq_f64(vmulq_f64(fr, gr), fi, gi), scale);
-            const float64x2_t dti = vmulq_f64(vfmsq_f64(vmulq_f64(fi, gr), fr, gi), scale);
-            tr[v] = vaddq_f64(tr[v], dtr);
-            ti[v] = vaddq_f64(ti[v], dti);
-            /* 4 |C| |dt|^2 < tol  <=>  4 |c'.c'|^2 |dt|^4 < tol^2 |G|^2 */
             float64x2_t ccr = vfmsq_f64(vmulq_f64(xpr[v], xpr[v]), xpi[v], xpi[v]);
             ccr = vfmsq_f64(vfmaq_f64(ccr, ypr[v], ypr[v]), ypi[v], ypi[v]);
             ccr = vfmsq_f64(vfmaq_f64(ccr, zpr[v], zpr[v]), zpi[v], zpi[v]);
             float64x2_t cci = vmulq_f64(xpr[v], xpi[v]);
             cci = vfmaq_f64(vfmaq_f64(cci, ypr[v], ypi[v]), zpr[v], zpi[v]);
             cci = vaddq_f64(cci, cci);
-            const float64x2_t cc2 = vfmaq_f64(vmulq_f64(ccr, ccr), cci, cci);
-            const float64x2_t dt2 = vfmaq_f64(vmulq_f64(dtr, dtr), dti, dti);
-            const float64x2_t predicted = vmulq_f64(vmulq_n_f64(cc2, 4.0), vmulq_f64(dt2, dt2));
+            /* q, a square root of G^2-FH, with Im q >= 0 */
+            const float64x2_t qr = vsubq_f64(vfmsq_f64(vmulq_f64(gr, gr), gi, gi), vfmsq_f64(vmulq_f64(fr, ccr), fi, cci));
+            const float64x2_t qi = vfmsq_f64(vfmsq_f64(vmulq_f64(vaddq_f64(gr, gr), gi), fr, cci), fi, ccr);
+            const float64x2_t size = vsqrtq_f64(vfmaq_f64(vmulq_f64(qr, qr), qi, qi));
+            const float64x2_t big = vsqrtq_f64(vfmaq_n_f64(vdupq_n_f64(1e-300), vaddq_f64(size, vabsq_f64(qr)), 0.5));
+            const float64x2_t small = vdivq_f64(vmulq_n_f64(qi, 0.5), big);
+            const uint64x2_t left = vcltzq_f64(qr), sign = vdupq_n_u64(1ull << 63);
+            const float64x2_t sr = vbslq_f64(left, small, vbslq_f64(sign, qi, big));
+            const float64x2_t si = vmaxq_f64(vbslq_f64(left, big, vabsq_f64(small)), vdupq_n_f64(1e-30));
+            /* dt = -F/(G+q) = -F conj(G+q) / |G+q|^2 */
+            gr = vfmaq_f64(gr, side[v], sr);
+            gi = vfmaq_f64(gi, side[v], si);
+            const float64x2_t den = vfmaq_f64(vmulq_f64(gr, gr), gi, gi);
+            const float64x2_t scale = vdivq_f64(vdupq_n_f64(-1), den);
+            const float64x2_t dtr = vmulq_f64(vfmaq_f64(vmulq_f64(fr, gr), fi, gi), scale);
+            const float64x2_t dti = vmulq_f64(vfmsq_f64(vmulq_f64(fi, gr), fr, gi), scale);
+            tr[v] = vaddq_f64(tr[v], dtr);
+            ti[v] = vmulq_f64(side[v], vmaxq_f64(vabsq_f64(vaddq_f64(ti[v], dti)), vdupq_n_f64(1e-15)));
+            /* 2 bow^2 |dt|^4 (Im t^2 + 4 |dt|^2) < tol^2 Im t^2 is enough for the bound above. */
+            const float64x2_t dt2 = vfmaq_f64(vmulq_f64(dtr, dtr), dti, dti), y2 = vmulq_f64(ti[v], ti[v]);
+            const float64x2_t rest = vmulq_f64(vmulq_n_f64(vmulq_f64(dt2, dt2), 2*bow*bow), vfmaq_n_f64(y2, dt2, 4));
+            const uint64x2_t later = {iters[2*v] ? ~0ull : 0, iters[2*v + 1] ? ~0ull : 0};
             stop[v] = vorrq_u64(vcltq_f64(dt2, vdupq_n_f64(tol*tol)),
-                                vcltq_f64(predicted, vmulq_n_f64(den, tol*tol)));
+                                vandq_u64(later, vcltq_f64(rest, vmulq_n_f64(y2, tol*tol))));
             /* A NaN denominator fails both comparisons and counts as not normal. */
             const uint64x2_t normal = vandq_u64(vcgtq_f64(den, vdupq_n_f64(DBL_MIN)),
                                                 vcltq_f64(den, vdupq_n_f64(DBL_MAX/4)));
@@ -233,7 +251,8 @@ int rootfinder16_refine_edge_r64(int64_t nc, const double *coef, int64_t count,
                 const int64_t jn = pairs[next];
                 const double _Complex t = tinit[edge + edges*jn];
                 tr[v] = set_lane(tr[v], lane, creal(t));
-                ti[v] = set_lane(ti[v], lane, cimag(t));
+                side[v] = set_lane(side[v], lane, copysign(1, cimag(t)));
+                ti[v] = set_lane(ti[v], lane, copysign(fmax(fabs(cimag(t)), 1e-15), cimag(t)));
                 x0[v] = set_lane(x0[v], lane, tx[3*jn]);
                 y0[v] = set_lane(y0[v], lane, tx[3*jn + 1]);
                 z0[v] = set_lane(z0[v], lane, tx[3*jn + 2]);

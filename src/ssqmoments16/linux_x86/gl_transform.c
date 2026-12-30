@@ -115,7 +115,7 @@ static void apply(int64_t n, const double *hi, const double *lo, double *moments
 __attribute__((target("avx2,fma")))
 int ssqmoments16_apply_gl_r64(int64_t n, const double *hi, const double *lo, double *moments)
 {
-    if (n != 16 && n != 24) return 1;
+    if (n != 8 && n != 16 && n != 24) return 1;
     if (!apply_symmetric(2, n, hi, lo, moments)) apply(n, hi, lo, moments);
     return 0;
 }

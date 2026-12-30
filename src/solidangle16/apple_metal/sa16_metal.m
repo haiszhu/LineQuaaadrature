@@ -41,7 +41,7 @@ int sa16_metal_create(sa16_metal_kernels **kernels, id<MTLDevice> device)
         // queues and counters. In FP32: the gauge vectors, sums, status,
         // queues and counters.
         const int bytes = precision ? 4 * 3 * 29 * 24 + 4 * batch + batch + 2 * 5 * batch + 4 * 5
-                                    : 4 * 3 * (19 * 24 + 12) + 4 * 6 * scratch + 8 * batch + batch + 2 * 3 * batch +
+                                    : 4 * 3 * (19 * 24 + 18) + 4 * 6 * scratch + 8 * batch + batch + 2 * 3 * batch +
                                           2 * 4 * batch + 4 * 6;
         if (layout[0] < 32 || layout[0] % 32 || batch < 1 || batch > 65535 || bytes > 32768) return 2;
         MTLCompileOptions *options = [MTLCompileOptions new];

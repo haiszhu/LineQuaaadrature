@@ -29,7 +29,7 @@ static inline vec dot(const vec d[3], const double *u)
     return d[0]*u[0] + d[1]*u[1] + d[2]*u[2];
 }
 
-/* rfc 4. Specialize the recurrence length at the two supported GL orders. */
+/* rfc 4. Specialize the recurrence length at the three supported GL orders. */
 static inline __attribute__((always_inline))
 int project(int64_t m, int n, const double *tx, const double *sx, int64_t stride,
             const int64_t *route, const double complex *seed, const double *e1,
@@ -117,6 +117,7 @@ int solidangle16_project_r64(int64_t m, int64_t n, const double *tx, const doubl
         const double *e2, const double *leg, const double *first, const double *second,
         double complex *roots)
 {
+    if (n == 8) return !project(m,8,tx,sx,stride,route,seed,e1,e2,leg,first,second,roots);
     if (n == 16) return !project(m,16,tx,sx,stride,route,seed,e1,e2,leg,first,second,roots);
     if (n == 24) return !project(m,24,tx,sx,stride,route,seed,e1,e2,leg,first,second,roots);
     return 1;
@@ -124,10 +125,10 @@ int solidangle16_project_r64(int64_t m, int64_t n, const double *tx, const doubl
 
 /* No NEON kernel yet: the plain code of asvestas_solid_angle.f90 runs. To be optimized for this platform. */
 int solidangle16_root_sums_r64(int64_t n, const double *tx, const double *sx, const double *e1, const double *e2,
-                               const double *qhat, const double *dgamma, const double *t, const double *w,
-                               const double *w1, const double *w12, const double *z, const double *root, double *sums)
+                               const double *qhat, const double *dgamma, const double *beta, const double *t,
+                               const double *w, const double *w1, const double *w12, const double *z, const double *root, double *sums)
 {
-    (void)n; (void)tx; (void)sx; (void)e1; (void)e2; (void)qhat; (void)dgamma; (void)t; (void)w; (void)w1; (void)w12;
+    (void)n; (void)tx; (void)sx; (void)e1; (void)e2; (void)qhat; (void)dgamma; (void)beta; (void)t; (void)w; (void)w1; (void)w12;
     (void)z; (void)root; (void)sums;
     return 1;
 }

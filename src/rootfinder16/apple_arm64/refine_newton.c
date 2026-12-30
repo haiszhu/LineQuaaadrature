@@ -1,6 +1,7 @@
 #include <arm_neon.h>
 #include <complex.h>
 #include <float.h>
+#include <math.h>
 #include <stdint.h>
 
 #define LEGENDRE_STEP(k) { (2*(k)+1)/((k)+1.0), -(k)/((k)+1.0) }
@@ -30,8 +31,12 @@ int rootfinder16_refine_newton_r64(int64_t n, const double *xhat, const double *
     if (n != 16 && n != 24) return 1;
     const float64x2_t one = {1, 0}, zero = {0, 0}, rotate_sign = {-1, 1};
     const float64x2_t target_x = {x0, 0}, target_y = {y0, 0}, target_z = {z0, 0};
-    float64x2_t t = {creal(initial), cimag(initial)};
-    const double tol = 1e-15;
+    const double tol = 1e-15, side = copysign(1, cimag(initial));
+    float64x2_t t = {creal(initial), side*fmax(fabs(cimag(initial)), 1e-15)};
+    double bow = 0;                     /* as in rootfinder.f90 */
+    for (int64_t k = 2; k < n; ++k)
+        bow += (k - 1.0)*k*(k + 1)*(k + 2)/16*sqrt(xhat[k]*xhat[k] + yhat[k]*yhat[k] + zhat[k]*zhat[k]);
+    bow /= sqrt(xhat[1]*xhat[1] + yhat[1]*yhat[1] + zhat[1]*zhat[1]);
     for (int iter = 0; iter < 20; ++iter) {
         float64x2_t p0 = one, p1 = t, d0 = zero, d1 = one;
         float64x2_t x = {xhat[0], 0}, y = {yhat[0], 0}, z = {zhat[0], 0};
@@ -71,16 +76,27 @@ int rootfinder16_refine_newton_r64(int64_t n, const double *xhat, const double *
         z = vsubq_f64(z,target_z);
         float64x2_t f = vaddq_f64(vaddq_f64(complex_mul(x,x),complex_mul(y,y)),
                                  complex_mul(z,z));
-        /* fp = F'/2. Scale its conjugate before multiplying by -F. */
+        /* fp = F'/2 and h = r'.r'. The step is -F/(fp+q), q^2 = fp^2-F h, with Im q on the side of Im t. */
         float64x2_t fp = vaddq_f64(vaddq_f64(complex_mul(x,xp),complex_mul(y,yp)),
                                   complex_mul(z,zp));
+        float64x2_t h = vaddq_f64(vaddq_f64(complex_mul(xp,xp),complex_mul(yp,yp)),
+                                 complex_mul(zp,zp));
+        const float64x2_t q2 = vsubq_f64(complex_mul(fp,fp),complex_mul(f,h));
+        double _Complex q;
+        __real__ q = vgetq_lane_f64(q2,0);
+        __imag__ q = vgetq_lane_f64(q2,1);
+        q = csqrt(q);
+        const double turn = cimag(q)*side < 0 ? -1 : 1;
+        fp = vaddq_f64(fp,(float64x2_t){turn*creal(q), side*fmax(fabs(cimag(q)),1e-30)});
         double den = vaddvq_f64(vmulq_f64(fp,fp));
         /* Leave extreme scales and non-finite denominators to Fortran. */
         if (!(den > DBL_MIN && den < DBL_MAX/4)) return 1;
-        float64x2_t inverse = vmulq_n_f64(vmulq_f64(fp,rotate_sign),0.5/den);
+        float64x2_t inverse = vmulq_n_f64(vmulq_f64(fp,rotate_sign),1/den);
         float64x2_t dt = complex_mul(f,inverse);
         t = vaddq_f64(t,dt);
-        if (vaddvq_f64(vmulq_f64(dt,dt)) < tol*tol) {
+        t = vsetq_lane_f64(side*fmax(fabs(vgetq_lane_f64(t,1)),1e-15),t,1);
+        const double step = sqrt(vaddvq_f64(vmulq_f64(dt,dt)));
+        if (step < tol || (iter && bow*step*step*(1 + 2*step/fabs(vgetq_lane_f64(t,1))) < tol)) {
             __real__ *root = vgetq_lane_f64(t,0);
             __imag__ *root = vgetq_lane_f64(t,1);
             return 0;
