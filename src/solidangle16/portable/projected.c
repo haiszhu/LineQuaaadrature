@@ -11,10 +11,10 @@ int solidangle16_project_r64(int64_t m, int64_t n, const double *tx, const doubl
 }
 
 int solidangle16_root_sums_r64(int64_t n, const double *tx, const double *sx, const double *e1, const double *e2,
-                               const double *qhat, const double *dgamma, const double *t, const double *w,
-                               const double *w1, const double *w12, const double *z, const double *root, double *sums)
+                               const double *qhat, const double *dgamma, const double *beta, const double *t,
+                               const double *w, const double *w1, const double *w12, const double *z, const double *root, double *sums)
 {
-    (void)n; (void)tx; (void)sx; (void)e1; (void)e2; (void)qhat; (void)dgamma; (void)t; (void)w; (void)w1; (void)w12;
+    (void)n; (void)tx; (void)sx; (void)e1; (void)e2; (void)qhat; (void)dgamma; (void)beta; (void)t; (void)w; (void)w1; (void)w12;
     (void)z; (void)root; (void)sums;
     return 1;
 }

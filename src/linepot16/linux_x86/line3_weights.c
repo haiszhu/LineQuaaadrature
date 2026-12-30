@@ -14,6 +14,21 @@ static inline __m256d squared_distance(const double *source, const __m256d targe
     return _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)), _mm256_mul_pd(dz, dz));
 }
 
+// 1/sqrt(r2): the RSQRTPS estimate v, with e = 1 - r2 v^2 at most 7.4e-4, times the series of (1-e)^(-1/2). Its
+// term in e^5 is spread over those in e and e^3, which leaves 4e-18. The same as inverse_power(r2,1) of layerpot16.
+__attribute__((target("avx2,fma"), always_inline))
+static inline __m256d inverse_root(__m256d r2)
+{
+    const double E2 = 7.4e-4*7.4e-4, c5 = 0.24609375;
+    const __m256d one = _mm256_set1_pd(1);
+    __m256d v = _mm256_cvtps_pd(_mm_rsqrt_ps(_mm256_cvtpd_ps(r2)));
+    __m256d e = _mm256_fnmadd_pd(r2, _mm256_mul_pd(v, v), one), s = _mm256_set1_pd(0.2734375);
+    s = _mm256_fmadd_pd(s, e, _mm256_set1_pd(0.3125 + 1.25*c5*E2));
+    s = _mm256_fmadd_pd(s, e, _mm256_set1_pd(0.375));
+    s = _mm256_fmadd_pd(s, e, _mm256_set1_pd(0.5 - 0.3125*c5*E2*E2));
+    return _mm256_mul_pd(v, _mm256_fmadd_pd(s, e, one));
+}
+
 // Level 1 with unchanged nodes and an identity projection. Four adjacent
 // nodes share a target and write directly to contiguous output elements.
 __attribute__((target("avx2")))
@@ -87,10 +102,12 @@ static void uniform_weights(int n, int nref, int64_t batch, int64_t stride,
         for (int first = 0; first < nref; first += tile) {
             int length = nref-first < tile ? nref-first : tile;
             _Alignas(64) double kernel[tile*block*4];
+            #pragma GCC unroll 3
             for (int q = 0; q < length; ++q) {
                 for (int v = 0; v < block/4; ++v) {
                     __m256d r2 = squared_distance(sx + 3*(first+q), target[v]);
-                    __m256d inv = _mm256_div_pd(_mm256_set1_pd(1), _mm256_sqrt_pd(r2));
+                    // Division and square root have their own unit: one node of three goes there.
+                    __m256d inv = q%3 ? inverse_root(r2) : _mm256_div_pd(_mm256_set1_pd(1), _mm256_sqrt_pd(r2));
                     __m256d inv2 = _mm256_mul_pd(inv, inv);
                     double *k = kernel + q*columns + 4*v;
                     _mm256_store_pd(k, inv);

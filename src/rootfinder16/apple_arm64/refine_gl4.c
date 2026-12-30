@@ -1,319 +1,297 @@
-/* Distance roots of cubic edges, two targets per vector. */
+/* Distance roots on order-4 edges, on 8 Gauss nodes, for all pairs, Apple ARM64
+ * NEON. Order 8 has the same in refine_gl8.c.
+ *
+ * An edge is a polynomial r(t) of degree 7 from the target. A step solves
+ * its linear part exactly,
+ *   (r + r' dt)^2 = 0,  dt = -F/(G + S),  S^2 = G^2 - AF,
+ * F = r.r, G = r.r', A = r'.r', S in the upper half plane. Its error is the
+ * curvature times dt^2 however close the two roots are, so no seed is needed:
+ * the first step starts at the real parameter of the edge's linear part, with
+ * its cubic part, the Legendre series up to P3. What it leaves of that in r.r,
+ * over the slope of r.r, corrects it to second order. The next step takes all
+ * terms. There the slope of r.r is 2 S up to the curvature, so that every
+ * further value of r.r gains as much again as the step did.
+ *
+ * A polynomial p at z = a+ib comes from division by t^2 - 2a t + |z|^2,
+ *   p(z) = p0 + i b p1,  p'(z) = d0 + i b d1,
+ * in real arithmetic. Eight targets go together, one coordinate at a time: that
+ * fills the latency of the recurrence and its registers. Four or fewer that
+ * remain on an edge go as four. Order 8 takes sixteen through the square roots
+ * and divisions, but an order-4 patch has about 13 of these pairs on an edge. */
 #include <arm_neon.h>
 #include <complex.h>
-#include <float.h>
-#include <math.h>
 #include <stdint.h>
 
-static inline int lane_set(uint64x2_t mask, int lane)
-{
-    return (int)((lane ? vgetq_lane_u64(mask, 1) : vgetq_lane_u64(mask, 0)) & 1);
-}
+typedef float64x2_t v2;
+enum { MOST = 4 };   /* vectors of a batch, W = 4 or 2 of them */
+#define INLINE static inline __attribute__((always_inline))
+#define EACH _Pragma("clang loop unroll(full)") for (int w = 0; w < W; ++w)
+/* Keeps the values of x together: clang would order the code one vector after
+ * the other, and the core does not look ahead far enough to overlap them. */
+#define TOGETHER(x) do { if (W == 4) __asm__ volatile("" : "+w"((x)[0]), "+w"((x)[1]), "+w"((x)[2]), "+w"((x)[3])); \
+                         else __asm__ volatile("" : "+w"((x)[0]), "+w"((x)[1])); } while (0)
+INLINE v2 both(double a) { return vdupq_n_f64(a); }
 
-/* Four coefficients (GL4 edges) are a cubic p(t). For a target x the
- * squared distance F(t) = (p(t)-x).(p(t)-x) is then a real polynomial of
- * degree 6. Its three highest coefficients depend on the edge only; the
- * four lowest are formed once per target from u = p(0)-x, which is of the
- * size of the target's distance, so no large terms cancel.
- *
- * Every root starts from that of |k0 + k1 t - x|^2, the edge's linear
- * Legendre part, which has a positive imaginary part, and takes three Newton
- * steps, two roots per vector, the first on F without its two highest terms.
- * The root stops if |dt| or the predicted next step, 2 |dt_k|^3/|dt_{k-1}|^2,
- * is below tol Im z or 1e-15: the moments feel an error of z by its ratio to
- * Im z.
- * Few vectors hold a root that does not, and take more steps by themselves.
- * The flag is 1 if the root converged, 0 otherwise.
- *
- * With tol above 1e-15, roots with |Im z| < NEAR_AXIS then go to near_axis4. */
-enum { SWEEP = 64, MAX_ITER = 20 };
-#define NEAR_AXIS 0.03
-
-/* The moments of 1/|t-z|^3 feel an error of z by its ratio to Im z, and F
- * expanded in t cancels |u|^2 near the edge, which leaves about 1e-16/Im z in
- * the root. Here F = r.r with r = p(t) - x formed at t, whose terms are of the
- * size of the distance. The next Newton step near a pair of close roots is
- * about |dt|^2/(2 Im t); a root stops once that is below 0.01 tol Im t, so that
- * the moments, about pi times as sensitive, keep tol, or once |dt| < 1e-15 as
- * for a target on the edge. Two roots per vector, a the
- * monomial coefficients. z and its conjugate are both roots: the steps run
- * with Im z >= 0, and the sign it came with is put back.
- *
- * Newton never leaves the real axis, and the seed's imaginary part rounds to
- * zero next to the edge: such a root restarts from the nearest point of the
- * edge. Moments over a real root in [-1,1] do not exist, and the remainder of
- * 1/|t-z|^3 divides by Im z, so Im z is at least 1e-13, some ten times what
- * rounding resolves, and beyond the ends 1e-8 (|Re z|-1), which moves no
- * distance |t-z| by more than 1e-16. */
-static void nearest4(double (*a)[4], const double *x, double *re, double *im)
+/* r.r, r.r' and r'.r' at a+ib for half of the targets, the imaginary parts
+ * without a factor b and the first and last also without 2 */
+INLINE void products(const int W, const double (*c)[8], const v2 (*x0)[MOST], const v2 *a, const v2 *b,
+                     v2 *fr, v2 *fi, v2 *gr, v2 *gi, v2 *ar, v2 *ai)
 {
-    double best = INFINITY, t = 0, r2 = 0, d2 = 1;
-    for (int k = -6; k <= 7; ++k) {
-        /* The samples, then the first of the steps from the best one. */
-        const int steps = k < 7 ? 1 : 8;
-        double u = k < 7 ? 0.25*k : t;
-        for (int step = 0; step < steps; ++step) {
-            double rd = 0;
-            r2 = d2 = 0;
-            for (int c = 0; c < 3; ++c) {
-                const double r = a[c][0] - x[c] + u*(a[c][1] + u*(a[c][2] + u*a[c][3]));
-                const double d = a[c][1] + u*(2*a[c][2] + 3*u*a[c][3]);
-                r2 += r*r; rd += r*d; d2 += d*d;
+    v2 a2[MOST], b2[MOST], p[MOST];
+    EACH { a2[w] = a[w] + a[w]; b2[w] = b[w]*b[w]; p[w] = a[w]*a[w] + b2[w]; }
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 3; ++k) {
+        v2 q1[MOST], q2[MOST], e1[MOST], e2[MOST];
+        EACH {
+            q2[w] = both(c[k][7]);
+            q1[w] = c[k][6] + a2[w]*c[k][7];
+            const v2 q = (c[k][5] - p[w]*c[k][7]) + a2[w]*q1[w];
+            e2[w] = q2[w];
+            e1[w] = q1[w] + a2[w]*c[k][7];
+            q2[w] = q1[w];
+            q1[w] = q;
+        }
+        TOGETHER(q1); TOGETHER(e1);
+#pragma clang loop unroll(full)
+        for (int i = 4; i > 0; --i) {
+            const v2 ci = both(c[k][i]);
+            EACH {
+                const v2 q = (ci - p[w]*q2[w]) + a2[w]*q1[w], e = (q1[w] - p[w]*e2[w]) + a2[w]*e1[w];
+                q2[w] = q1[w]; q1[w] = q;
+                e2[w] = e1[w]; e1[w] = e;
             }
-            if (k < 7) {
-                if (r2 < best) { best = r2; t = u; }
-            } else if (step + 1 < steps) {
-                u -= rd/d2;
-            }
+            TOGETHER(q1); TOGETHER(e1);
         }
-        *re = u;
-    }
-    *im = sqrt(r2/d2);
-}
-
-static void near_axis4(double (*a)[4], int64_t count, const int64_t *slots, const double *tx,
-                       int64_t edges, double _Complex *troot, int64_t *flags, double tol)
-{
-    const float64x2_t near_tol = vdupq_n_f64(0.02*tol), floor2 = vdupq_n_f64(1e-30);
-    for (int64_t k = 0; k < count; k += 2) {
-        const int64_t ja = slots[k], jb = slots[k + 1 < count ? k + 1 : k];
-        float64x2_t u[3];
-        for (int c = 0; c < 3; ++c)
-            u[c] = vsubq_f64(vdupq_n_f64(a[c][0]), vcombine_f64(vld1_f64(tx + 3*ja + c), vld1_f64(tx + 3*jb + c)));
-        const int64_t id[2] = {ja, jb};
-        double re[2], im[2], sign[2];
-        for (int l = 0; l < 2; ++l) {
-            const int64_t slot = edges*id[l];
-            re[l] = creal(troot[slot]);
-            im[l] = fabs(cimag(troot[slot]));
-            sign[l] = cimag(troot[slot]) < 0 ? -1 : 1;
-            if (im[l] == 0) nearest4(a, tx + 3*id[l], re + l, im + l);
+        /* p(z) = q1 z + (c0 - p q2), and the quotient at z is e1 - e2 conj(z) */
+        v2 p0[MOST], d0[MOST], d1[MOST], h1[MOST], h2[MOST];
+        EACH {
+            p0[w] = (x0[k][w] - p[w]*q2[w]) + a[w]*q1[w];
+            d0[w] = q1[w] - 2*(b2[w]*e2[w]);
+            d1[w] = 2*(e1[w] - a[w]*e2[w]);
+            h1[w] = b2[w]*q1[w]; h2[w] = b2[w]*d1[w];
         }
-        float64x2_t x = vld1q_f64(re), y = vld1q_f64(im);
-        uint64x2_t live = vdupq_n_u64(~0ull);
-        for (int iter = 0; iter < 60 && (vgetq_lane_u64(live, 0) | vgetq_lane_u64(live, 1)); ++iter) {
-            float64x2_t fr = vdupq_n_f64(0), fi = fr, gr = fr, gi = fr;
-            for (int c = 0; c < 3; ++c) {
-                const float64x2_t a1 = vdupq_n_f64(a[c][1]);
-                const float64x2_t pr = vfmaq_n_f64(vdupq_n_f64(a[c][2]), x, a[c][3]), pi = vmulq_n_f64(y, a[c][3]);
-                const float64x2_t qr = vfmsq_f64(vfmaq_f64(a1, pr, x), pi, y), qi = vfmaq_f64(vmulq_f64(pr, y), pi, x);
-                const float64x2_t rr = vfmsq_f64(vfmaq_f64(u[c], qr, x), qi, y), ri = vfmaq_f64(vmulq_f64(qr, y), qi, x);
-                /* p' = q + t (a2 + 2 a3 t) */
-                const float64x2_t er = vfmaq_n_f64(pr, x, a[c][3]), ei = vfmaq_n_f64(pi, y, a[c][3]);
-                const float64x2_t dr = vfmsq_f64(vfmaq_f64(qr, er, x), ei, y), di = vfmaq_f64(vfmaq_f64(qi, er, y), ei, x);
-                fr = vfmsq_f64(vfmaq_f64(fr, rr, rr), ri, ri);
-                fi = vfmaq_f64(fi, rr, ri);
-                gr = vfmsq_f64(vfmaq_f64(gr, rr, dr), ri, di);
-                gi = vfmaq_f64(vfmaq_f64(gi, rr, di), ri, dr);
-            }
-            /* dt = -F/F' with Im F = 2 fi and F' = 2 g */
-            const float64x2_t den = vfmaq_f64(vmulq_f64(gr, gr), gi, gi);
-            const float64x2_t scale = vdivq_f64(vdupq_n_f64(-1), den), half = vmulq_n_f64(fr, 0.5);
-            const float64x2_t dtr = vmulq_f64(vfmaq_f64(vmulq_f64(half, gr), fi, gi), scale);
-            const float64x2_t dti = vmulq_f64(vfmsq_f64(vmulq_f64(fi, gr), half, gi), scale);
-            const uint64x2_t step = vandq_u64(live, vandq_u64(vcgtq_f64(den, vdupq_n_f64(DBL_MIN)),
-                                                              vcltq_f64(den, vdupq_n_f64(DBL_MAX/4))));
-            x = vbslq_f64(step, vaddq_f64(x, dtr), x);
-            y = vbslq_f64(step, vabsq_f64(vaddq_f64(y, dti)), y);
-            const float64x2_t dt2 = vfmaq_f64(vmulq_f64(dtr, dtr), dti, dti);
-            const uint64x2_t stop = vorrq_u64(vcltq_f64(dt2, vmulq_f64(near_tol, vmulq_f64(y, y))), vcltq_f64(dt2, floor2));
-            live = vbicq_u64(step, stop);
+        TOGETHER(p0); TOGETHER(d0); TOGETHER(d1);
+        EACH {
+            const v2 p1 = q1[w];
+            fr[w] = (k ? fr[w] : both(0)) + p0[w]*p0[w] - h1[w]*p1;
+            gr[w] = (k ? gr[w] : both(0)) + p0[w]*d0[w] - h1[w]*d1[w];
+            ar[w] = (k ? ar[w] : both(0)) + d0[w]*d0[w] - h2[w]*d1[w];
         }
-        vst1q_f64(re, x);
-        vst1q_f64(im, y);
-        for (int l = 0; l < 2; ++l) {
-            im[l] = fmax(im[l], fmax(1e-13, 1e-8*(fabs(re[l]) - 1)));
-            troot[edges*id[l]] = CMPLX(re[l], sign[l]*im[l]);
-            flags[edges*id[l]] = isfinite(re[l]) && isfinite(im[l]);
+        TOGETHER(fr); TOGETHER(gr); TOGETHER(ar);
+        EACH {
+            const v2 p1 = q1[w];
+            fi[w] = (k ? fi[w] : both(0)) + p0[w]*p1;
+            gi[w] = (k ? gi[w] : both(0)) + p0[w]*d1[w] + p1*d0[w];
+            ai[w] = (k ? ai[w] : both(0)) + d0[w]*d1[w];
         }
+        TOGETHER(fi); TOGETHER(gi); TOGETHER(ai);
     }
 }
 
-/* The Newton step dt = -F/F' of the real polynomial F = sum c_k t^k of degree 6
- * or, with top = 4, of its terms up to t^4, at z = x + iy, and |F'|^2. F is
- * divided by the real quadratic (t-z)(t-conj z) = t^2 - s t + n:
- *   F = (t^2 - s t + n) Q + b1 t + b0, F(z) = b0 + b1 z, F'(z) = b1 + 2iy Q(z),
- * with Q(z) from a second division. That takes two real operations per degree,
- * against four for a complex Horner step; the newest term comes last, for one
- * latency per degree. The recurrences lose about 1/Im z in accuracy. */
-typedef struct { float64x2_t re, im, slope2; } newton_step;
-static inline __attribute__((always_inline)) newton_step newton6(int top, const float64x2_t *c, float64x2_t c4,
-        float64x2_t c5, float64x2_t c6, float64x2_t x, float64x2_t y)
+/* One step from a+ib, returned in (da, db), and -1/(2 S) there in (sr, si). */
+INLINE void step(const int W, const double (*c)[8], const v2 (*x0)[MOST], const v2 *a, const v2 *b, v2 *da, v2 *db, v2 *sr, v2 *si)
 {
-    const float64x2_t s = vaddq_f64(x, x), y2 = vaddq_f64(y, y), n = vfmaq_f64(vmulq_f64(x, x), y, y);
-    float64x2_t b5, b4 = c4, b3, q3, q2 = c4, q1;
-    if (top == 6) {
-        b5 = vfmaq_f64(c5, s, c6);
-        b4 = vfmaq_f64(vfmsq_f64(c4, n, c6), s, b5);
-        b3 = vfmaq_f64(vfmsq_f64(c[3], n, b5), s, b4);
-        q3 = vfmaq_f64(b5, s, c6);
-        q2 = vfmaq_f64(vfmsq_f64(b4, n, c6), s, q3);
-        q1 = vfmaq_f64(vfmsq_f64(b3, n, q3), s, q2);
-    } else {
-        b3 = vfmaq_f64(c[3], s, c4);
-        q1 = vfmaq_f64(b3, s, c4);
+    v2 fr[MOST], fi[MOST], gr[MOST], gi[MOST], ar[MOST], ai[MOST];
+    products(W, c, x0, a, b, fr, fi, gr, gi, ar, ai);
+    v2 tr[MOST], ti[MOST], s1[MOST], s0[MOST], hr[MOST], hi[MOST];
+    EACH {
+        fi[w] = 2*b[w]*fi[w]; gi[w] = b[w]*gi[w]; ai[w] = 2*b[w]*ai[w];
+        tr[w] = (gr[w]*gr[w] - gi[w]*gi[w]) - (ar[w]*fr[w] - ai[w]*fi[w]);
+        ti[w] = gr[w]*gi[w] - 0.5*(ar[w]*fi[w] + ai[w]*fr[w]);
     }
-    const float64x2_t b2 = vfmaq_f64(vfmsq_f64(c[2], n, b4), s, b3);
-    const float64x2_t b1 = vfmaq_f64(vfmsq_f64(c[1], n, b3), s, b2);
-    const float64x2_t b0 = vfmsq_f64(c[0], n, b2), q0 = vfmsq_f64(b2, n, q2);
-    const float64x2_t fr = vfmaq_f64(b0, b1, x), fi = vmulq_f64(b1, y);
-    const float64x2_t gr = vfmsq_f64(b1, y2, vmulq_f64(q1, y)), gi = vmulq_f64(y2, vfmaq_f64(q0, q1, x));
-    newton_step p;
-    p.slope2 = vfmaq_f64(vmulq_f64(gr, gr), gi, gi);
-    const float64x2_t scale = vdivq_f64(vdupq_n_f64(-1), p.slope2);
-    p.re = vmulq_f64(vfmaq_f64(vmulq_f64(fr, gr), fi, gi), scale);
-    p.im = vmulq_f64(vfmsq_f64(vmulq_f64(fi, gr), fr, gi), scale);
-    return p;
+    TOGETHER(tr); TOGETHER(ti);
+    /* S = ti/s1 + i s1, and dt = -F s1/(G s1 + S s1) */
+    EACH s1[w] = vsqrtq_f64(tr[w]*tr[w] + 4*(ti[w]*ti[w]));
+    TOGETHER(s1);
+    EACH s1[w] = vsqrtq_f64(vmaxq_f64(0.5*(s1[w] - tr[w]), both(1e-60)));
+    TOGETHER(s1);
+    EACH {
+        s0[w] = s1[w]*s1[w]; hr[w] = gr[w]*s1[w] + ti[w]; hi[w] = gi[w]*s1[w] + s0[w];
+        tr[w] = -s1[w]/(hr[w]*hr[w] + hi[w]*hi[w]);
+    }
+    TOGETHER(tr);
+    EACH {
+        da[w] = (fr[w]*hr[w] + fi[w]*hi[w])*tr[w];
+        db[w] = (fi[w]*hr[w] - fr[w]*hi[w])*tr[w];
+    }
+    EACH tr[w] = -0.5*s1[w]/(ti[w]*ti[w] + s0[w]*s0[w]);   /* -1/(2 S) = tr (ti - i s0) */
+    TOGETHER(tr);
+    EACH { sr[w] = tr[w]*ti[w]; si[w] = -tr[w]*s0[w]; }
 }
 
-/* One edge: coef holds the x, y and z columns of its Legendre coefficients,
- * troot and flags its first entries of (edges, count) arrays. Returns 0 when
- * every flag is 1. */
-static int refine_edge4(const double *coef, int64_t count, const double *tx, int64_t edges,
-                        double _Complex *troot, int64_t *flags, double tol)
+/* The correction (r.r)(-1/(2 S)) at a+ib, with -1/(2 S) = sr + i si, for half
+ * of the targets. */
+INLINE void correct(const int W, const double (*c)[8], const v2 (*x0)[MOST], const v2 *a, const v2 *b, const v2 *sr, const v2 *si,
+                    v2 *da, v2 *db)
 {
-    int failed = 0;
-    /* P2 = (3t^2-1)/2 and P3 = (5t^3-3t)/2. a holds the monomial
-     * coefficients, lowest power first, per coordinate. */
-    double a[3][4];
-    for (int c = 0; c < 3; ++c) {
-        const double *k = coef + 4*c;
-        a[c][0] = k[0] - 0.5*k[2];
-        a[c][1] = k[1] - 1.5*k[3];
-        a[c][2] = 1.5*k[2];
-        a[c][3] = 2.5*k[3];
+    v2 a2[MOST], b2[MOST], p[MOST], fr[MOST], fi[MOST];
+    EACH { a2[w] = a[w] + a[w]; b2[w] = b[w]*b[w]; p[w] = a[w]*a[w] + b2[w]; fr[w] = fi[w] = both(0); }
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 3; ++k) {
+        v2 q1[MOST], q2[MOST];
+        EACH { q2[w] = both(c[k][7]); q1[w] = c[k][6] + a2[w]*c[k][7]; }
+#pragma clang loop unroll(full)
+        for (int i = 5; i > 0; --i) {
+            const v2 ci = both(c[k][i]);
+            EACH { const v2 q = (ci - p[w]*q2[w]) + a2[w]*q1[w]; q2[w] = q1[w]; q1[w] = q; }
+            TOGETHER(q1);
+        }
+        EACH q2[w] = (x0[k][w] - p[w]*q2[w]) + a[w]*q1[w];
+        TOGETHER(q2);
+        EACH { fr[w] = (fr[w] + q2[w]*q2[w]) - (b2[w]*q1[w])*q1[w]; fi[w] += q2[w]*q1[w]; }
+        TOGETHER(fr); TOGETHER(fi);
     }
-    /* F(t) = |u|^2 + 2 u.(a1 t + a2 t^2 + a3 t^3) + |a1 t + a2 t^2 + a3 t^3|^2.
-     * r holds the coefficients of t^2 to t^6 of the last term. */
-    double r[7] = {0};
-    for (int c = 0; c < 3; ++c) {
-        r[2] += a[c][1]*a[c][1];
-        r[3] += 2*a[c][1]*a[c][2];
-        r[4] += a[c][2]*a[c][2] + 2*a[c][1]*a[c][3];
-        r[5] += 2*a[c][2]*a[c][3];
-        r[6] += a[c][3]*a[c][3];
+    EACH {
+        const v2 f1 = 2*b[w]*fi[w];
+        da[w] = fr[w]*sr[w] - f1*si[w];
+        db[w] = fr[w]*si[w] + f1*sr[w];
     }
-    const double inverse_k1 = 1/(coef[1]*coef[1] + coef[5]*coef[5] + coef[9]*coef[9]);
-    const float64x2_t tol2_4 = vdupq_n_f64(tol*tol/4), zero = vdupq_n_f64(0);
-    const float64x2_t r2 = vdupq_n_f64(r[2]), r3 = vdupq_n_f64(r[3]);
-    const float64x2_t r4 = vdupq_n_f64(r[4]), r5 = vdupq_n_f64(r[5]), r6 = vdupq_n_f64(r[6]);
-    const float64x2_t floor2 = vdupq_n_f64(1e-30), dbl_min = vdupq_n_f64(DBL_MIN), dbl_max = vdupq_n_f64(DBL_MAX/4);
-
-    /* The seed from f = (|u|^2, 2 u.a1, 2 u.a2 + r2, 2 u.a3 + r3): with
-     * w = x - k0 = -u - k2/2, w.k1 = -k1.k2/2 - u.a1 - 0.6 u.a3 and
-     * |w|^2 = |u|^2 + u.a2/1.5 + |k2|^2/4 (k Legendre, a monomial). */
-    const double k12 = 0.5*(coef[1]*coef[2] + coef[5]*coef[6] + coef[9]*coef[10]);
-    const double k22 = 0.25*(coef[2]*coef[2] + coef[6]*coef[6] + coef[10]*coef[10]);
-    const float64x2_t dot0 = vdupq_n_f64(-k12 + 0.3*r[3]), norm0 = vdupq_n_f64(k22 - r[2]/3);
-    /* Up to SWEEP roots pass short loops, so that out-of-order execution
-     * overlaps the steps of different vectors. */
-    for (int64_t first = 0; first < count; first += SWEEP) {
-        const int64_t n = count - first < SWEEP ? count - first : SWEEP, nv = (n + 1)/2;
-        float64x2_t f[SWEEP/2][4], tr[SWEEP/2], ti[SWEEP/2], step2[SWEEP/2];
-        int64_t slow[SWEEP/2 + 1], near[SWEEP + 1], nslow = 0, nnear = 0;
-        /* The low coefficients of F, two roots per vector. */
-        for (int64_t v = 0; v < nv; ++v) {
-            /* Pad an odd count with the last pair; only real slots are written. */
-            const int64_t ja = first + 2*v, jb = first + (2*v + 1 < n ? 2*v + 1 : 2*v);
-            float64x2x3_t p;
-            if (jb == ja + 1) {
-                p = vld3q_f64(tx + 3*ja);
-            } else {
-                for (int c = 0; c < 3; ++c) p.val[c] = vsetq_lane_f64(tx[3*jb + c], vdupq_n_f64(tx[3*ja + c]), 1);
-            }
-            float64x2_t s0 = zero, s1 = zero, s2 = zero, s3 = zero;
-            for (int c = 0; c < 3; ++c) {
-                const float64x2_t u = vsubq_f64(vdupq_n_f64(a[c][0]), p.val[c]);
-                s0 = vfmaq_f64(s0, u, u);
-                s1 = vfmaq_n_f64(s1, u, a[c][1]);
-                s2 = vfmaq_n_f64(s2, u, a[c][2]);
-                s3 = vfmaq_n_f64(s3, u, a[c][3]);
-            }
-            f[v][0] = s0;
-            f[v][1] = vaddq_f64(s1, s1);
-            f[v][2] = vaddq_f64(vaddq_f64(s2, s2), r2);
-            f[v][3] = vaddq_f64(vaddq_f64(s3, s3), r3);
-        }
-        /* Seeds and the first step. */
-        for (int64_t v = 0; v < nv; ++v) {
-            const float64x2_t *c = f[v];
-            const float64x2_t along = vmulq_n_f64(vfmsq_n_f64(vfmsq_n_f64(dot0, c[1], 0.5), c[3], 0.3), inverse_k1);
-            const float64x2_t norm = vfmaq_n_f64(vaddq_f64(c[0], norm0), c[2], 1.0/3);
-            const float64x2_t across = vsqrtq_f64(vmaxq_f64(zero, vfmsq_f64(vmulq_n_f64(norm, inverse_k1), along, along)));
-            const newton_step p = newton6(4, c, r4, r5, r6, along, across);
-            tr[v] = vaddq_f64(along, p.re);
-            ti[v] = vaddq_f64(across, p.im);
-        }
-        for (int64_t v = 0; v < nv; ++v) {
-            const newton_step p = newton6(6, f[v], r4, r5, r6, tr[v], ti[v]);
-            tr[v] = vaddq_f64(tr[v], p.re);
-            ti[v] = vaddq_f64(ti[v], p.im);
-            step2[v] = vfmaq_f64(vmulq_f64(p.re, p.re), p.im, p.im);
-        }
-        /* The third step, with the test. */
-        for (int64_t v = 0; v < nv; ++v) {
-            const newton_step p = newton6(6, f[v], r4, r5, r6, tr[v], ti[v]);
-            const float64x2_t x = vaddq_f64(tr[v], p.re), y = vaddq_f64(ti[v], p.im), last = step2[v];
-            const float64x2_t dt2 = vfmaq_f64(vmulq_f64(p.re, p.re), p.im, p.im), bound = vmaxq_f64(vmulq_f64(vmulq_f64(y, y), tol2_4), floor2);
-            const uint64x2_t stop = vcltq_f64(vmulq_f64(vmulq_f64(dt2, dt2), dt2), vmulq_f64(vmulq_f64(last, last), bound));
-            tr[v] = x;
-            ti[v] = y;
-            step2[v] = dt2;
-            slow[nslow] = v;
-            nslow += 1 + (int64_t)(vgetq_lane_u64(stop, 0) & vgetq_lane_u64(stop, 1));
-        }
-        for (int64_t j = 0; j < n; ++j) flags[edges*(first + j)] = 1;
-        /* More steps for the vectors with an unfinished root; a lane that is
-         * done keeps its root. */
-        for (int64_t k = 0; k < nslow; ++k) {
-            const int64_t v = slow[k];
-            float64x2_t x = tr[v], y = ti[v], last = step2[v];
-            uint64x2_t live = vdupq_n_u64(~0ull), fail = vdupq_n_u64(0);
-            for (int iter = 0; iter < MAX_ITER && (vgetq_lane_u64(live, 0) | vgetq_lane_u64(live, 1)); ++iter) {
-                const newton_step p = newton6(6, f[v], r4, r5, r6, x, y);
-                const uint64x2_t normal = vandq_u64(vcgtq_f64(p.slope2, dbl_min), vcltq_f64(p.slope2, dbl_max));
-                const uint64x2_t step = vandq_u64(live, normal);
-                x = vbslq_f64(step, vaddq_f64(x, p.re), x);
-                y = vbslq_f64(step, vaddq_f64(y, p.im), y);
-                const float64x2_t dt2 = vfmaq_f64(vmulq_f64(p.re, p.re), p.im, p.im), bound = vmaxq_f64(vmulq_f64(vmulq_f64(y, y), tol2_4), floor2);
-                const uint64x2_t stop = vorrq_u64(vcltq_f64(dt2, bound), vcltq_f64(vmulq_f64(vmulq_f64(dt2, dt2), dt2),
-                                                  vmulq_f64(vmulq_f64(last, last), bound)));
-                last = dt2;
-                fail = vorrq_u64(fail, vbicq_u64(live, normal));
-                live = vbicq_u64(step, stop);
-            }
-            tr[v] = x;
-            ti[v] = y;
-            fail = vorrq_u64(fail, live);
-            failed |= vmaxvq_u32(vreinterpretq_u32_u64(fail)) != 0;
-            for (int lane = 0; lane < 2 && 2*v + lane < n; ++lane)
-                flags[edges*(first + 2*v + lane)] = !lane_set(fail, lane);
-        }
-        for (int64_t v = 0; v < nv; ++v) {
-            const int64_t j = first + 2*v;
-            const uint64x2_t mask = vcaltq_f64(ti[v], vdupq_n_f64(NEAR_AXIS));
-            vst1q_f64((double *)(troot + edges*j), vzip1q_f64(tr[v], ti[v]));
-            near[nnear] = j;
-            nnear += (int64_t)(vgetq_lane_u64(mask, 0) & 1);
-            if (2*v + 1 == n) break;
-            vst1q_f64((double *)(troot + edges*(j + 1)), vzip2q_f64(tr[v], ti[v]));
-            near[nnear] = j + 1;
-            nnear += (int64_t)(vgetq_lane_u64(mask, 1) & 1);
-        }
-        if (nnear && tol > 1e-15) {
-            near_axis4(a, nnear, near, tx, edges, troot, flags, tol);
-            for (int64_t k = 0; k < nnear; ++k) failed |= flags[edges*near[k]] != 1;
-        }
-    }
-    return failed;
 }
 
-/* troot and flags are column-major (edges, m) arrays, coeff is (4, 3, edges). */
-int32_t rootfinder16_refine_gl4_r64(int64_t m, const double *tx, int64_t edges, const double *coeff,
+/* The products of the cubic part of the edge at the real a, for half of the
+ * targets: with d = t-a its r.r/2 is f/2 + g d + h/2 d^2 + u d^2 + v d^3 + q d^4. */
+INLINE void cubic_products(const int W, const double (*c)[8], const double (*cubic)[4], const v2 (*x0)[MOST], const v2 *a,
+                           v2 *f, v2 *g, v2 *h, v2 *u, v2 *v, v2 *q)
+{
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 3; ++k) {
+        /* r, r', r''/2 and r'''/6 = c3 at a */
+        const v2 c0 = both(cubic[k][0] - c[k][0]), c3 = both(cubic[k][3]);
+        v2 q1[MOST], q2[MOST], q3[MOST];
+        EACH { q2[w] = cubic[k][2] + a[w]*c3; q1[w] = cubic[k][1] + a[w]*q2[w]; q2[w] = q2[w] + a[w]*c3; }
+        TOGETHER(q1); TOGETHER(q2);
+        EACH { q3[w] = q2[w] + a[w]*c3; q2[w] = q1[w] + a[w]*q2[w]; q1[w] = (x0[k][w] + c0) + a[w]*q1[w]; }
+        TOGETHER(q1); TOGETHER(q2); TOGETHER(q3);
+        EACH {
+            f[w] = (k ? f[w] : both(0)) + q1[w]*q1[w];
+            g[w] = (k ? g[w] : both(0)) + q1[w]*q2[w];
+            h[w] = (k ? h[w] : both(0)) + q2[w]*q2[w];
+        }
+        TOGETHER(f); TOGETHER(g); TOGETHER(h);
+        EACH {
+            u[w] = (k ? u[w] : both(0)) + q1[w]*q3[w];
+            v[w] = (k ? v[w] : both(0)) + q2[w]*q3[w] + q1[w]*c3;
+            q[w] = (k ? q[w] : both(0)) + 0.5*(q3[w]*q3[w]) + q2[w]*c3;
+        }
+        TOGETHER(u); TOGETHER(v); TOGETHER(q);
+    }
+}
+
+/* A batch of 2 W targets from j up, the last one again beyond m. */
+INLINE void batch(const int W, int64_t j, int64_t m, const double *tx, int64_t e, int64_t edges, const double *l,
+                  const double (*c)[8], const double (*cubic)[4], double is2, v2 bow2, v2 tol2, double _Complex *troot, int64_t *flags)
+{
+    const v2 low = both(1e-15);
+    int64_t id[2*MOST];
+    v2 x0[3][MOST], a[MOST], b[MOST], da[MOST], db[MOST];
+    for (int i = 0; i < 2*W; ++i) id[i] = j + i < m ? j + i : m - 1;
+    v2 f[MOST], g[MOST], h[MOST], u[MOST], v[MOST], q[MOST];
+    EACH {
+        const double *y0 = tx + 3*id[2*w], *y1 = tx + 3*id[2*w + 1];
+        const v2 x = {y0[0], y1[0]}, y = {y0[1], y1[1]}, z = {y0[2], y1[2]};
+        a[w] = ((x - l[0])*l[1] + (y - l[8])*l[9] + (z - l[16])*l[17])*is2;
+        x0[0][w] = c[0][0] - x; x0[1][w] = c[1][0] - y; x0[2][w] = c[2][0] - z;
+    }
+    TOGETHER(a);
+    const v2 (*const xx)[MOST] = (const v2 (*)[MOST])x0;
+    cubic_products(W, c, cubic, xx, a, f, g, h, u, v, q);
+    EACH { b[w] = vsqrtq_f64(vmaxq_f64(f[w]*h[w] - g[w]*g[w], both(0))); f[w] = 1/h[w]; }
+    TOGETHER(b); TOGETHER(f);
+    EACH { b[w] = vmaxq_f64(b[w]*f[w], low); g[w] = -g[w]*f[w]; }
+    TOGETHER(b); TOGETHER(g);
+    /* dt = g + i b leaves E = dt^2 (u + v dt + q dt^2) of r.r/2, with the
+     * slope P = i b h + dt (2u + 3v dt + 4q dt^2) and the curvature
+     * H = h + 2u: add d - H d^2/(2P), d = -E/P. Not where b is too small
+     * for that slope. */
+    v2 er[MOST], ei[MOST], pr[MOST], pi[MOST], ip[MOST];
+    EACH {
+        const v2 d2 = g[w]*g[w] - b[w]*b[w], e2 = 2*(g[w]*b[w]), vb = v[w]*b[w], ud = u[w] + v[w]*g[w];
+        const v2 qr = q[w]*d2, qi = q[w]*e2, cr = ud + qr, ci = vb + qi;
+        const v2 sr = 2*(ud + 2*qr) + v[w]*g[w], si = 3*vb + 4*qi;
+        er[w] = d2*cr - e2*ci; ei[w] = d2*ci + e2*cr;
+        pr[w] = g[w]*sr - b[w]*si; pi[w] = b[w]*(h[w] + sr) + g[w]*si;
+        h[w] = 0.5*h[w] + u[w];
+    }
+    TOGETHER(er); TOGETHER(ei); TOGETHER(pr); TOGETHER(pi);
+    EACH ip[w] = -1/(pr[w]*pr[w] + pi[w]*pi[w]);
+    TOGETHER(ip);
+    EACH {
+        pr[w] *= ip[w]; pi[w] = -pi[w]*ip[w];                       /* -1/P */
+        const v2 dr = er[w]*pr[w] - ei[w]*pi[w], di = er[w]*pi[w] + ei[w]*pr[w];
+        const v2 cr = h[w]*(dr*dr - di*di), ci = h[w]*(2*(dr*di));
+        const v2 sr = dr + (cr*pr[w] - ci*pi[w]), si = di + (cr*pi[w] + ci*pr[w]);
+        const uint64x2_t good = vcltq_f64(dr*dr + di*di, 0.0625*(b[w]*b[w]));
+        a[w] += g[w] + vbslq_f64(good, sr, both(0));
+        b[w] += vbslq_f64(good, si, both(0));
+    }
+    TOGETHER(a); TOGETHER(b);
+    uint64x2_t open[MOST], any = vdupq_n_u64(1);
+    for (int it = 0; it < 12 && vmaxvq_u32(vreinterpretq_u32_u64(any)); ++it) {
+        v2 sr[MOST], si[MOST], d2[MOST];
+        step(W, c, xx, a, b, da, db, sr, si);
+        EACH {
+            a[w] += da[w];
+            b[w] = vabsq_f64(b[w] + db[w]);
+            d2[w] = da[w]*da[w] + db[w]*db[w];
+        }
+        for (int more = 0; more < 3 && vmaxvq_u32(vreinterpretq_u32_u64(any)); ++more) {
+            correct(W, c, xx, a, b, sr, si, da, db);
+            any = vdupq_n_u64(0);
+            /* The step solved for the curvature too, which leaves an error
+             * of 3 bow |dt|^2/(2b) in its slope. With twice that, the error
+             * left against tol b. At b = 0 the slope is only rounding:
+             * nothing above the step is added. */
+            EACH {
+                const v2 now = da[w]*da[w] + db[w]*db[w];
+                const uint64x2_t less = vcleq_f64(now, d2[w]);
+                a[w] += vbslq_f64(less, da[w], both(0));
+                b[w] = vabsq_f64(b[w] + vbslq_f64(less, db[w], both(0)));
+                open[w] = ~vcleq_f64(9*bow2*((d2[w]*d2[w])*now), tol2*((b[w]*b[w])*(b[w]*b[w])) + 1e-90);
+                any = vorrq_u64(any, open[w]);
+            }
+        }
+    }
+    for (int i = 0; i < 2*W && j + i < m; ++i) {
+        const double re = ((double *)a)[i], im = ((double *)b)[i];
+        troot[e + edges*(j + i)] = CMPLX(re, im > 1e-15 ? im : 1e-15);
+        flags[e + edges*(j + i)] = !((uint64_t *)open)[i];
+    }
+}
+
+/* coef(8,3,edges) are the Legendre coefficients of the edges, troot(edges,m)
+ * the roots in the upper half plane, with an error below tol times Im, flags 1
+ * where they converged. Returns 0. */
+int32_t rootfinder16_refine_gl4_r64(int64_t m, const double *tx, int64_t edges, const double *coef,
                                     double tol, double _Complex *troot, int64_t *flags)
 {
-    int failed = 0;
-    for (int64_t e = 0; e < edges; ++e)
-        failed |= refine_edge4(coeff + 12*e, m, tx, edges, troot + e, flags + e, tol);
-    return failed;
+    for (int64_t e = 0; e < edges; ++e) {
+        double c[3][8], cubic[3][4];
+        for (int k = 0; k < 3; ++k) {
+            const double *l = coef + 8*(3*e + k);
+            cubic[k][0] = l[0] - 0.5*l[2]; cubic[k][1] = l[1] - 1.5*l[3]; cubic[k][2] = 1.5*l[2]; cubic[k][3] = 2.5*l[3];
+            c[k][0] = l[0] - 0.5*l[2] + 0.375*l[4] - 0.3125*l[6];
+            c[k][1] = l[1] - 1.5*l[3] + 1.875*l[5] - 2.1875*l[7];
+            c[k][2] = 1.5*l[2] - 3.75*l[4] + 6.5625*l[6];
+            c[k][3] = 2.5*l[3] - 8.75*l[5] + 19.6875*l[7];
+            c[k][4] = 4.375*l[4] - 19.6875*l[6];
+            c[k][5] = 7.875*l[5] - 43.3125*l[7];
+            c[k][6] = 14.4375*l[6];
+            c[k][7] = 26.8125*l[7];
+        }
+        /* the seed's line, and a bound for the curvature on |t| < 1 */
+        const double *l = coef + 24*e, s2 = l[1]*l[1] + l[9]*l[9] + l[17]*l[17], is2 = 1/s2;
+        double bow = 0;
+        for (int k = 2; k < 8; ++k) {
+            double n2 = 0;
+            for (int i = 0; i < 3; ++i) n2 += c[i][k]*c[i][k];
+            bow += 0.25*k*k*(k - 1)*(k - 1)*n2;
+        }
+        const v2 bow2 = both(6*bow*is2), tol2 = both(tol*tol);
+        const double (*const cc)[8] = (const double (*)[8])c, (*const c3)[4] = (const double (*)[4])cubic;
+        for (int64_t j = 0; j < m; j += 8) {
+            if (m - j > 4) batch(4, j, m, tx, e, edges, l, cc, c3, is2, bow2, tol2, troot, flags);
+            else batch(2, j, m, tx, e, edges, l, cc, c3, is2, bow2, tol2, troot, flags);
+        }
+    }
+    return 0;
 }

@@ -3,7 +3,7 @@
 #include <string.h>
 #include <arm_neon.h>
 
-// NEON forms the inverse powers for a whole batch of targets, then dgemm accumulates them against w*P.
+// NEON forms the requested inverse powers for eight targets at a time.
 
 extern void dgemm_(const char *, const char *, const int *, const int *, const int *, const double *,
     const double *, const int *, const double *, const int *, const double *, double *, const int *);
@@ -21,15 +21,16 @@ static inline __attribute__((always_inline)) void inverse_powers(size_t nq, size
         tz[v] = vld1q_f64(t+16+2*v);
     }
     const float64x2_t one = vdupq_n_f64(1);
-    const size_t stride = powers == 3 ? 24 : 16;
+    const size_t stride = powers == 4 ? 16 : 8*powers;
     for (size_t q=0; q<nq; ++q, sx+=3, k+=stride) {
         float64x2_t sx0=vdupq_n_f64(sx[0]), sx1=vdupq_n_f64(sx[1]), sx2=vdupq_n_f64(sx[2]);
         for (size_t v=0; v<4; ++v) {
             float64x2_t a=vsubq_f64(sx0,tx[v]), b=vsubq_f64(sx1,ty[v]), c=vsubq_f64(sx2,tz[v]);
             float64x2_t r2=vfmaq_f64(vfmaq_f64(vmulq_f64(a,a),b,b),c,c);
-            float64x2_t inv=vdivq_f64(one,vsqrtq_f64(r2)), inv2=vmulq_f64(inv,inv);
-            float64x2_t inv3=vmulq_f64(inv,inv2);
+            float64x2_t inv=vdivq_f64(one,vsqrtq_f64(r2));
             vst1q_f64(k+2*v,inv);
+            if (powers == 1) continue;
+            float64x2_t inv2=vmulq_f64(inv,inv), inv3=vmulq_f64(inv,inv2);
             vst1q_f64(k+8+2*v,inv3);
             if (powers == 3) vst1q_f64(k+16+2*v,vmulq_f64(inv3,inv2));
             if (powers == 4) {
@@ -61,10 +62,10 @@ static void line3_identity(int64_t n, int64_t m, int64_t stride, const double *s
         for (size_t k=0;k<(size_t)n;k+=2) {
             float64x2_t r2=radius2(x,sx+3*k), weight=vld1q_f64(wt+k);
             float64x2_t inv=vdivq_f64(vdupq_n_f64(1),vsqrtq_f64(r2));
-            float64x2_t a=vmulq_f64(weight,inv),inv2=vmulq_f64(inv,inv);
-            float64x2_t b=vmulq_f64(a,inv2);
+            float64x2_t a=vmulq_f64(weight,inv);
             vst1q_f64(e1+dst+k,a);vst1q_f64(w1+dst+k,weight);
             if (max_power<3) continue;
+            float64x2_t inv2=vmulq_f64(inv,inv),b=vmulq_f64(a,inv2);
             vst1q_f64(e3+dst+k,b);vst1q_f64(w3+dst+k,weight);
             if (max_power<5) continue;
             float64x2_t c=vmulq_f64(b,inv2);
@@ -81,10 +82,9 @@ static void refined_weights(int64_t n,int64_t nq,int64_t m,int64_t stride,const 
     int64_t max_power,double *w7,double *e7) {
     // work: packed targets (24 per block), outputs (3*n*m, 4*n*m with 1/R^7), 128 bytes
     // of alignment slack, then the inverse powers (8*nq per power and block).
-    // max_power = 1 or 3 forms only 1/R and 1/R^3 and leaves the higher powers' w and
-    // e alone; max_power = 7 adds 1/R^7 in w7 and e7.
-    size_t blocks = ((size_t)m+7)/8, kinds = max_power==7 ? 4 : max_power==5 ? 3 : 2;
+    size_t blocks = ((size_t)m+7)/8, kinds = (size_t)(max_power+1)/2;
     size_t first = kinds==4 ? 2 : kinds;
+    const int project16 = n==16 && kinds==1;
     double *packed=work,*out=packed+24*blocks;
     double *powers=(double *)(((uintptr_t)(out+(kinds==4 ? 4 : 3)*(size_t)n*m)+127) & ~(uintptr_t)127);
     double *higher=powers+16*blocks*(size_t)nq;
@@ -98,10 +98,37 @@ static void refined_weights(int64_t n,int64_t nq,int64_t m,int64_t stride,const 
             packed[24*j+8+k] = x[1];
             packed[24*j+16+k] = x[2];
         }
-        double *block = powers+8*first*j*(size_t)nq;
-        if (kinds == 2) inverse_powers((size_t)nq,2,sx,packed+24*j,block,0);
+        double *block = project16 ? powers : powers+8*first*j*(size_t)nq;
+        if (kinds == 1) inverse_powers((size_t)nq,1,sx,packed+24*j,block,0);
+        else if (kinds == 2) inverse_powers((size_t)nq,2,sx,packed+24*j,block,0);
         else if (kinds == 3) inverse_powers((size_t)nq,3,sx,packed+24*j,block,0);
         else inverse_powers((size_t)nq,4,sx,packed+24*j,block,higher+16*j*(size_t)nq);
+        if (!project16) continue;
+
+        // Project w*P against this block of 1/R before reusing its storage.
+        // Two 12 x 4 tiles and one 4 x 8 tile keep at most 24 vector sums live.
+        #pragma clang loop unroll(full)
+        for (int tile=0; tile<3; ++tile) {
+            const int row=tile==2 ? 12 : 0, col=tile==1 ? 4 : 0;
+            const int pairs=tile==2 ? 2 : 6, cols=tile==2 ? 8 : 4;
+            float64x2_t sum[6][8] = {0};
+            #pragma clang loop unroll(disable)
+            for (size_t q=0; q<(size_t)nq; ++q) {
+                float64x2_t a[6];
+                for (int i=0; i<pairs; ++i) a[i]=vld1q_f64(p+16*q+row+2*i);
+                for (int t=0; t<cols; t+=2) {
+                    float64x2_t b=vld1q_f64(block+8*q+col+t);
+                    for (int i=0; i<pairs; ++i) {
+                        sum[i][t]=vfmaq_laneq_f64(sum[i][t],a[i],b,0);
+                        sum[i][t+1]=vfmaq_laneq_f64(sum[i][t+1],a[i],b,1);
+                    }
+                }
+            }
+            for (int t=0; t<cols && col+t<(int)count; ++t) {
+                double *y=out+16*(begin+col+t)+row;
+                for (int i=0; i<pairs; ++i) vst1q_f64(y+2*i,sum[i][t]);
+            }
+        }
     }
     // The sums through dgemm, a block of eight targets at a time: w*P (n by nq)
     // times the block's inverse powers, which hold the nodes along their rows and
@@ -111,7 +138,8 @@ static void refined_weights(int64_t n,int64_t nq,int64_t m,int64_t stride,const 
     double sums[24*24];
     const double *k=powers;
     double *o=out;
-    for (size_t pass=0; pass<(kinds==4 ? 2u : 1u); ++pass, o+=2*(size_t)n*m)
+    const size_t passes=project16 ? 0 : kinds==4 ? 2 : 1;
+    for (size_t pass=0; pass<passes; ++pass, o+=2*(size_t)n*m)
         for (size_t begin=0; begin<(size_t)m; begin+=8, k+=(size_t)columns*nq) {
             size_t count = (size_t)m-begin < 8 ? (size_t)m-begin : 8;
             dgemm_("N","T",&rows,&columns,&nodes,&one,p,&rows,k,&columns,&zero,sums,&rows);
@@ -124,10 +152,10 @@ static void refined_weights(int64_t n,int64_t nq,int64_t m,int64_t stride,const 
         const double *y=out+j*n;
         for (size_t k=0;k<(size_t)n;k+=2) {
             float64x2_t a=vld1q_f64(y+k);
-            float64x2_t r2=radius2(x,sx0+3*k),r=vsqrtq_f64(r2),r3=vmulq_f64(r,r2);
+            float64x2_t r2=radius2(x,sx0+3*k),r=vsqrtq_f64(r2);
             vst1q_f64(e1+dst+k,a);vst1q_f64(w1+dst+k,vmulq_f64(a,r));
             if (max_power<3) continue;
-            float64x2_t b=vld1q_f64(y+k+n*m);
+            float64x2_t b=vld1q_f64(y+k+n*m),r3=vmulq_f64(r,r2);
             vst1q_f64(e3+dst+k,b);vst1q_f64(w3+dst+k,vmulq_f64(b,r3));
             if (max_power<5) continue;
             float64x2_t c=vld1q_f64(y+k+2*n*m),r5=vmulq_f64(r3,r2);

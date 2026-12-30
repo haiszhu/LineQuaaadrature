@@ -13,8 +13,7 @@
 !                with nodal weights lambda_p (ssqmoments16), so that w_p = lambda_p |t-z|^p. Or lambda_1 serves every
 !                power, and correction returns what it misses of the higher ones.
 ! linepot_build_ssq_weights_r64 takes steps 1, 2 and 4, and linepot_line3weights_uniform_refinement_r64 step 3. An order's
-! own arguments pick its version. At order 4 step 3 gives the integrals of t^k
-! over the powers of R, k = 0 to 7, in place of weights at the nodes.
+! own arguments pick its version. At order 4 solidangle16 computes the uniform integrals of t^k/R^p with the solid angle.
 !
 ! The tuned kernels are tried first and return 0 when they did the work; the code here is what they compute, and runs
 ! where they decline.
@@ -35,12 +34,10 @@ module linepot_line_weights_mod
   public :: linepot_line3weights_uniform_refinement_r64, linepot_build_ssq_weights_r64
   public :: linepot8_build_ssq_weights_r64      ! for a caller with a flat correction, which the shared name cannot match
 
-  ! The tables for one order are set by rrq_reference_r64. The nr samples of an edge are nroot nodes that
-  ! give the root, then at swap+1 the nodes tgl, and at level+1 those of the four levels one after another. At orders 16 and 8 all
-  ! three start at the first sample. Order 4 ends with the nodes tgl: refine takes them to the levels in step 5, where a target
-  ! needs one. The ng weights of an edge go with the nodes tgl. Those of rfc=0:3 at order 4 are instead the integrals of t^k over
-  ! a power of R, k=0:7: powers holds t^2k+t^(2k+1), k=0:3, at the nodes of the levels, and the same with a minus in column 7-k.
-  ! Column 7-k is column k at -t, as in refine of the other orders, and the tuned kernels use that.
+  ! The tables for one order are set by rrq_reference_r64. The nr samples of an edge are the nroot nodes of
+  ! the fit, then at swap+1 the nodes tgl, which give the root, and at level+1 those of the four levels one after another. At orders 16 and 8 all
+  ! three start at the first sample. The ng weights go with the nodes tgl. At order 4 only swaps use them,
+  ! and the edge samples end with the eight nodes tgl.
   type, public :: linepot_tables
     integer :: nv=0                                          ! nodes of a patch, 136, 36 or 10 for order 16, 8 or 4
     integer :: nr=0,ng=0,ncorr=0                             ! samples, weights and corrections of an edge
@@ -584,9 +581,10 @@ contains
   subroutine linepot4_build_ssq_weights_r64(m,tx,sbdnp,sxbd0,legmat,tol,nquad,tgl,wgl,transform_hi,transform_lo, &
       rfc,troot,w1,w3,w5,correction,nq)
     ! linepot16_build_ssq_weights_r64 for one panel per edge. sxbd0 holds the
-    ! edges at their 4 Gauss nodes and legmat the transform to Legendre
-    ! coefficients: the cubic edge gives the roots troot, to tol. The weights
-    ! are at the nquad = 4 or 5 Gauss nodes tgl of the same edges.
+    ! edges at their nquad = 8 Gauss nodes tgl and legmat the transform to
+    ! Legendre coefficients. The weights are at these nodes and the roots
+    ! troot, to tol, are of the polynomial through them: with the root of another
+    ! curve |t-troot|/R is not smooth next to the edge.
     ! A root outside the Bernstein ellipse rho leaves the plain Gauss rule,
     ! rfc = 0, with w1 = w3 = w5 = wgl. A root inside takes the singularity
     ! swap, rfc = 4: w1 are the weights of 1/R, before the division by R as
@@ -596,18 +594,21 @@ contains
     ! nq adds the uniform levels of
     ! linepot16_build_ssq_weights_r64: rfc = 0..3 is the coarsest one, nq/nq(1)
     ! equal panels of nq(1) nodes, whose Bernstein ellipses exclude the root,
-    ! for errors of 1e-7 in 1/R; nq(l) = 0 skips level l-1. The test takes the root of
+    ! for errors of 1e-6 in 1/R; nq(l) = 0 skips level l-1. The test takes the root of
     ! the linear part of the edge, which needs no iteration, and
-    ! rho = exp((9+d)/nq(1)+p b) on p panels, b the size of the quadratic and
+    ! rho = rho0 exp(p b) on p panels, b the size of the quadratic and
     ! cubic Legendre coefficients over the linear one: the two roots differ by
-    ! about b. d = size(correction,1): 1/R^3 and 1/R^5 lose more. A pair whose root
+    ! about b. rho0 = exp(7.6/nq(1)), and exp((9+d)/nq(1)) with d = size(correction,1)
+    ! powers more, for errors to 2e-6 in 1/R^3 and 5e-6 in 1/R^5. A pair inside the
+    ! ellipses gets its root and the same test with that and rho0, because b
+    ! puts far roots inside. A pair whose root
     ! does not converge gets the finest level. Only the
     ! pairs with rfc = 4 get a root and weights here. With nq they come first
     ! in troot, w1 and correction, one after the other: edge by edge, each
     ! edge's targets in order. solidangle16 and quatapprox16's order-4
     ! kernels take them so, and the former has the sums of the others.
     integer(int64), intent(in) :: m,sbdnp,nquad
-    real(real64), intent(in) :: tx(3,m),sxbd0(3,4,sbdnp),legmat(4,4),tol
+    real(real64), intent(in) :: tx(3,m),sxbd0(3,nquad,sbdnp),legmat(nquad,nquad),tol
     real(real64), intent(in) :: tgl(nquad),wgl(nquad),transform_hi(nquad,nquad),transform_lo(nquad,nquad)
     integer(int64), intent(out) :: rfc(sbdnp,m)
     complex(real64), intent(out) :: troot(sbdnp,m)
@@ -616,17 +617,16 @@ contains
     integer(int64), intent(in), optional :: nq(4)
     real(real64), parameter :: rho=exp(2.25_real64), major=2/(rho+1/rho), minor=2/(rho-1/rho)
     integer(int64), parameter :: chunk=64
-    real(real64) :: coeff(4,3,sbdnp),chunk_w1(nquad,chunk)
+    real(real64) :: coeff(8,3,sbdnp),chunk_w1(nquad,chunk)
     complex(real64) :: roots(chunk),chunk_c(size(correction,1),chunk)
     integer(int64) :: ids(2,chunk),depth,swaps,used,e,i,j,k
 
+    if (nquad/=8) error stop 'linepot4_build_ssq_weights_r64: nquad must be 8'
     if (m<1 .or. sbdnp<1) return
     depth=size(correction,1,int64)
     do e=1,sbdnp
       do k=1,3
-        do i=1,4
-          coeff(i,k,e)=legmat(i,1)*sxbd0(k,1,e)+legmat(i,2)*sxbd0(k,2,e)+legmat(i,3)*sxbd0(k,3,e)+legmat(i,4)*sxbd0(k,4,e)
-        end do
+        coeff(:,k,e)=matmul(legmat,sxbd0(k,:,e))
       end do
     end do
     if (present(nq)) then
@@ -698,12 +698,13 @@ contains
       complex(real64), intent(out) :: roots4(1,m*sbdnp)
       real(real64), intent(out) :: weights4(nquad,m*sbdnp)
       complex(real64), intent(out) :: correction4(depth,m*sbdnp)
-      real(real64) :: xs(3,m,sbdnp),size2,bend,rho,panels,local,offset(3),b2,ellipse
-      integer(int64) :: count(sbdnp),list(m,sbdnp),converged(1,m),l
+      real(real64) :: xs(3,m,sbdnp),size2,bend,rho0,rho,panels,local,offset(3),b2,ellipse
+      integer(int64) :: count(sbdnp),list(m,sbdnp),converged(1,m),l,level
       logical :: done
 
+      rho0=exp(merge(7.6_real64,9._real64+depth,depth==0)/nq(1))
       done=all(nq==nq(1)*[1,2,3,4])
-      if (done) done=levels_gl4(m,sbdnp,tx,coeff,exp((9+depth)/real(nq(1),real64)),rfc,count,list,xs)==0
+      if (done) done=levels_gl4(m,sbdnp,tx,coeff(:4,:,:),rho0,rfc,count,list,xs)==0
       do e=1,merge(0_int64,sbdnp,done)
         size2=sum(coeff(2,:,e)**2)
         bend=sqrt((sum(coeff(3,:,e)**2)+sum(coeff(4,:,e)**2))/size2)
@@ -714,7 +715,7 @@ contains
           do l=4,1,-1
             if (nq(l)==0) cycle
             panels=real(nq(l)/nq(1),real64)
-            rho=exp((9+depth)/real(nq(1),real64)+panels*bend)
+            rho=rho0*exp(panels*bend)
             ! The root a+-ib, in the coordinates of the panel nearest to it.
             local=abs(dot_product(offset,coeff(2,:,e)))/size2
             b2=sum(offset**2)/size2-local**2
@@ -736,8 +737,18 @@ contains
         do j=1,count(e)
           k=k+1
           roots4(1,k)=roots4(1,used+j)
-          if (converged(1,j)==1) cycle
-          rfc(e,list(j,e)+1)=maxloc(nq,1)-1
+          level=4
+          if (converged(1,j)/=1) level=maxloc(nq,1)-1
+          ! The root itself against the ellipses of rho0.
+          do l=4,1,-1
+            if (nq(l)==0 .or. converged(1,j)/=1) cycle
+            panels=real(nq(l)/nq(1),real64)
+            local=abs(real(roots4(1,k),real64))
+            local=panels*(local+1)-2*min(aint((local+1)*(panels/2)),panels-1)-1
+            if ((2/(rho0+1/rho0)*local)**2+(2*panels/(rho0-1/rho0)*aimag(roots4(1,k)))**2>=1) level=l-1
+          end do
+          if (level==4) cycle
+          rfc(e,list(j,e)+1)=level
           k=k-1
         end do
         used=k
@@ -746,10 +757,10 @@ contains
     end subroutine
   end subroutine
 
-  ! Step 5: the root of each target and edge, the level rfc, and the weights where rfc is 4. The near targets of patch p, those of
+  ! Step 5: the level rfc for each target and edge, and the root and weights where rfc is 4. The near targets of patch p, those of
   ! group 3 and 4, come one after another in rfc to correction, from local_start(p) on, in the order they have in tx.
   subroutine linepot_build_ssq_weights_r64(ikernel,ref,device,npatches,local_start,m,tx,group,nr,edge, &
-      rfc,troot,weff1,weff3,weff5,correction,info)
+      rfc,troot,weff1,weff3,weff5,correction,info,tswap,wswap)
     integer, intent(in) :: ikernel
     type(linepot_tables), intent(in) :: ref
     integer, intent(in) :: device,npatches
@@ -762,34 +773,50 @@ contains
     complex(real64), intent(inout) :: troot(3,m)
     real(real64), intent(inout) :: weff1(ref%ng,3,m),weff3(ref%ng,3,m),weff5(ref%ng,3,m)
     complex(real64), intent(inout) :: correction(ref%ncorr,3,m)
-    integer, intent(out) :: info
+    integer, intent(inout) :: info
+    ! Order 4 can send the swaps straight to steps 6 and 7: the pairs with rfc=4 alone, edge by edge, their remainders in
+    ! correction in the same order. In that case troot and weff1 stay untouched.
+    complex(real64), optional, intent(inout) :: tswap(3,m)
+    real(real64), optional, intent(inout) :: wswap(8,3,m)
     integer(int64), parameter :: batch=256
     real(real64), allocatable :: w1(:,:,:),w3(:,:,:),w5(:,:,:)
     complex(real64), allocatable :: c(:,:,:)
-    real(real64) :: txc(3,batch+1)
-    integer(int64) :: i,j,k,l,nt,g,e,n
+    real(real64) :: txc(3,batch),x0(3),base(3,size(ref%tgl),3)
+    integer(int64) :: ids(batch+1),i,j,k,l,nt,g,e,n
     integer :: p,depth,power
 
-    if (device/=0) then                                      ! the GPU. No code yet: order 4
+    if (device/=0) then                                      ! the GPU
       info=linepot8_gpu_build_ssq_weights_r64(ref%power(ikernel),ref%nv,npatches,m,local_start,tx,group,edge,rfc,ikernel, &
           ref%gpu,troot,weff1,weff3)
       return
     end if
+    info=-1
+    if (present(tswap).neqv.present(wswap)) return
     info=0
     g=size(ref%tgl); power=ref%power(ikernel); depth=(power-1)/2
     if (ref%nv/=10) allocate(w1(g,3,batch),w3(g,3,batch),w5(g,3,batch))
     if (ref%nv==36.or.(ref%nv==136.and.depth>0)) allocate(c(depth,3,batch))
     do p=1,npatches
+      ! The edges' g nodes and the targets are taken from a point of the patch. The root of a close target feels rounding by its ratio
+      ! to the distance, and in the coordinates of the mesh that is the rounding of the whole mesh.
+      x0=edge(:,1,1,p)
+      do e=1,3
+        do n=1,g
+          base(:,n,e)=edge(:,ref%swap+n,e,p)-x0
+        end do
+      end do
       j=local_start(p); k=j                                  ! k: where the next near target goes
       do
         nt=0
         do while (j<local_start(p+1).and.nt<batch)
-          txc(:,nt+1)=tx(:,j)                                ! it stays if it is near
+          ids(nt+1)=j                                        ! it stays if it is near
           nt=nt+merge(1,0,group(j)>=3)
           j=j+1
         end do
         if (nt==0) exit
-        associate(base=>edge(:,:ref%nroot,:,p))
+        do i=1,nt
+          txc(:,i)=tx(:,ids(i))-x0
+        end do
         select case (ref%nv)
         case (136)
           call linepot16_build_ssq_weights_r64(nt,txc,g,3_int64,ref%nq,base,ref%tgl,ref%legmat,ref%transform_hi,ref%transform_lo, &
@@ -803,15 +830,22 @@ contains
         case default
           ! Order 4 returns the pairs with rfc=4 alone, edge by edge, each edge's targets in order.
           order4: block
-            real(real64) :: w1(5,3*nt),w3(5,3*nt),w5(5,3*nt),x(5,3),r(5)
+            real(real64) :: w1(8,3*nt),w3(8,3*nt),w5(8,3*nt),x(8,3),r(8)
             complex(real64) :: z(3*nt),c(depth,3,nt)
 
+            if (present(tswap)) then
+              call linepot4_build_ssq_weights_r64(nt,txc,3_int64,base,ref%legmat,1.e-9_real64,g,ref%tgl,ref%wgl,ref%transform_hi, &
+                  ref%transform_lo,rfc(1,k),tswap(1,k),wswap(1,1,k),w3,w5,c,ref%nq)
+              correction(:depth,:,k:k+nt-1)=c
+              k=k+nt
+              cycle
+            end if
             call linepot4_build_ssq_weights_r64(nt,txc,3_int64,base,ref%legmat,1.e-9_real64,g,ref%tgl,ref%wgl,ref%transform_hi, &
                 ref%transform_lo,rfc(1,k),z,w1,w3,w5,c,ref%nq)
             l=0
             do e=1,3
-              do n=1,5
-                x(n,:)=edge(:,ref%swap+n,e,p)
+              do n=1,8
+                x(n,:)=base(:,n,e)
               end do
               do i=k,k+nt-1
                 troot(e,i)=0
@@ -819,7 +853,7 @@ contains
                 l=l+1
                 troot(e,i)=z(l)
                 r=sqrt((x(:,1)-txc(1,i-k+1))**2+(x(:,2)-txc(2,i-k+1))**2+(x(:,3)-txc(3,i-k+1))**2)
-                weff1(:5,e,i)=w1(:,l)/(r+1.e-60_real64)
+                weff1(:,e,i)=w1(:,l)/(r+1.e-60_real64)
                 do n=1,depth
                   correction(n,e,i)=c(n,mod(l-1,3_int64)+1,(l-1)/3+1)
                 end do
@@ -827,7 +861,6 @@ contains
             end do
           end block order4
         end select
-        end associate
         if (depth>0.and.ref%nv/=10) correction(:depth,:,k:k+nt-1)=c(:,:,:nt)
         k=k+nt
       end do
@@ -854,12 +887,12 @@ contains
     integer(int64) :: j,k,nt,g
     integer :: p,power
 
-    if (device/=0) then                                      ! the GPU. No code yet: order 4
+    if (device/=0) then                                      ! the GPU
       info=linepot8_gpu_line3weights_uniform_refinement_r64(ref%nv,m,local_start,tx,group,edge,rfc,weff1,weff3,ikernel,ref%gpu)
       return
     end if
     info=0
-    if (ref%nv==10) return                                   ! order 4: step 6 makes them, from the R of the solid angle
+    if (ref%nv==10) return                                   ! order 4 uses the moments from step 6
     g=ref%ng; power=ref%power(ikernel)
     if (ref%nv==136) allocate(w1(g,3,batch),w3(g,3,batch),w5(g,3,batch))
     do p=1,npatches

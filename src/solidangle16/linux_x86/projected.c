@@ -9,7 +9,7 @@
 #include <string.h>
 
 #pragma GCC push_options
-#pragma GCC target("avx2")
+#pragma GCC target("avx2,fma")
 typedef __m256d vec;
 typedef struct { vec x,y; } zvec;
 
@@ -96,34 +96,45 @@ static double sum4(vec a)
 }
 
 static void sums4(int64_t n,const double *tx,const double *sx,const double *e1,const double *e2,
-       const double *qhat,const double *dgamma,const double *t,const double *w,const double *w1,
+       const double *qhat,const double *dgamma,const double *beta,const double *t,const double *w,const double *w1,
        const double *w12,const double *z,const double *root,double *sums)
 {
-    vec s0=_mm256_setzero_pd(),s1=s0,s2=s0;
+    /* The plain code of asvestas_solid_angle.f90 with g = 1/(t-root): sums of beta g, beta a g and beta h g, of lambda g and
+     * lambda a h g, and of w12 (t-conj(root)) for J. An i at the end is an imaginary part without its factor root[1]. */
+    vec s0=_mm256_setzero_pd(),s1=s0,pr=s0,pi=s0,ar=s0,ai=s0,hr=s0,hi=s0,lr=s0,li=s0,lp=s0,jr=s0,ji=s0;
     for(int64_t k=0;k<n;k+=4){
-        const double *s=sx+3*k,*g=dgamma+2*k;
+        const double *y=sx+3*k,*g=dgamma+2*k;
         vec d[3];
-        for(int c=0;c<3;c++)d[c]=_mm256_setr_pd(s[c],s[3+c],s[6+c],s[9+c])-tx[c];
-        vec re=dot(d,e1),im=dot(d,e2),a=dot(d,qhat)/_mm256_sqrt_pd(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);
+        for(int c=0;c<3;c++)d[c]=_mm256_setr_pd(y[c],y[3+c],y[6+c],y[9+c])-tx[c];
+        vec re=dot(d,e1),im=dot(d,e2),a=dot(d,qhat),R=_mm256_sqrt_pd(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);
         vec gr=_mm256_setr_pd(g[0],g[2],g[4],g[6]),gi=_mm256_setr_pd(g[1],g[3],g[5],g[7]);
-        vec x=_mm256_loadu_pd(t+k),u=x-root[0],v=x-z[0];
-        vec h=(gi*re-gr*im)/(re*re+im*im)-root[1]/(u*u+root[1]*root[1]);
-        s0+=_mm256_loadu_pd(w+k)*h;
-        s1+=_mm256_loadu_pd(w1+k)*(a*h);
-        s2+=_mm256_loadu_pd(w12+k)*(_mm256_sqrt_pd(v*v+z[1]*z[1])*a);
+        vec x=_mm256_loadu_pd(t+k),u=x-root[0],v=x-z[0],tw2=u*u+root[1]*root[1],tz=_mm256_sqrt_pd(v*v+z[1]*z[1]);
+        /* 1/R and 1/|t-z| from one division, 1/|gamma|^2 and s = 1/|t-root|^2 from another */
+        vec g2=re*re+im*im,over=1/(R*tz),r=tz*over,both=1/(g2*tw2),s=g2*both;
+        vec h=tz*r,hh=(gi*re-gr*im)*(tw2*both)-root[1]*s,l1=_mm256_loadu_pd(w1+k),l12=_mm256_loadu_pd(w12+k);
+        vec b=_mm256_loadu_pd(beta+k)*s,bu=b*u,l=l1*(R*over)*s;
+        s0+=_mm256_loadu_pd(w+k)*hh;
+        s1+=l1*(a*r*hh);
+        pr+=bu; ar=_mm256_fmadd_pd(bu,a,ar); hr=_mm256_fmadd_pd(bu,h,hr);
+        pi+=b; ai=_mm256_fmadd_pd(b,a,ai); hi=_mm256_fmadd_pd(b,h,hi);
+        lr=_mm256_fmadd_pd(l,u,lr); li+=l; lp=_mm256_fmadd_pd(l,a*h,lp);
+        jr=_mm256_fmadd_pd(l12,u,jr); ji+=l12;
     }
+    /* p = a(root) h(root), and Im(sum lambda (a h-p) g + p J) */
+    double q=root[1],Pr=sum4(pr),Pi=q*sum4(pi),Ar=sum4(ar),Ai=q*sum4(ai),Hr=sum4(hr),Hi=q*sum4(hi);
+    double br=Ar*Hr-Ai*Hi,bi=Ar*Hi+Ai*Hr,cr=Pr*Pr-Pi*Pi,ci=2*(Pr*Pi),c2=1/(cr*cr+ci*ci);
+    double p0=(br*cr+bi*ci)*c2,p1=(bi*cr-br*ci)*c2;
     sums[0]=sum4(s0);
-    sums[1]=sum4(s1);
-    sums[2]=sum4(s2);
+    sums[1]=sum4(s1)+q*sum4(lp)+p0*(q*(sum4(ji)-sum4(li)))+p1*(sum4(jr)-sum4(lr));
 }
 #pragma GCC pop_options
 
 int solidangle16_root_sums_r64(int64_t n,const double *tx,const double *sx,const double *e1,const double *e2,
-       const double *qhat,const double *dgamma,const double *t,const double *w,const double *w1,
+       const double *qhat,const double *dgamma,const double *beta,const double *t,const double *w,const double *w1,
        const double *w12,const double *z,const double *root,double *sums)
 {
     if(n%4 || !__builtin_cpu_supports("avx2"))return 1;
-    sums4(n,tx,sx,e1,e2,qhat,dgamma,t,w,w1,w12,z,root,sums);
+    sums4(n,tx,sx,e1,e2,qhat,dgamma,beta,t,w,w1,w12,z,root,sums);
     return 0;
 }
 
@@ -132,6 +143,6 @@ int solidangle16_project_r64(int64_t m,int64_t n,const double *tx,const double *
        const double *leg,const double *first,const double *second,double complex *roots)
 {
     const char *b=getenv("LP16_LAPLACE_BACKEND");
-    if((n!=16 && n!=24) || !b || strcmp(b,"avx2") || !__builtin_cpu_supports("avx2"))return 1;
+    if((n!=8 && n!=16 && n!=24) || !b || strcmp(b,"avx2") || !__builtin_cpu_supports("avx2"))return 1;
     return !project(m,(int)n,tx,sx,stride,route,seed,e1,e2,leg,first,second,roots);
 }

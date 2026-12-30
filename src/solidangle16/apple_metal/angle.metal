@@ -13,7 +13,8 @@
 // reaches from z, and the base Gauss nodes t_j with Lagrange polynomials L_j,
 //   h(t) = Im(Y'/Y - 1/(t - w)),  G(t) = a |t - z|/r,
 //   A_j = int L_j/|t - z|,  B_j = int L_j Im(1/(t - w))/|t - z|,
-//   edge = -(change of arg Y) - sum_j A_j G_j h_j - sum_j B_j G_j:
+//   edge = -(change of arg Y) - sum_j A_j G_j h_j - sum_j B_j G_j - lift,
+// Y from t = -1 to 1 on the edge's polynomial, which misses the vertices, and lift the way from there to them:
 // h and G are smooth, and A and B come from the Legendre moments
 // H_k = int P_k/|t - z| and F_k = int P_k/((t - w)|t - z|).
 //
@@ -436,7 +437,7 @@ static inline int panel_moments(Triple a, Triple b, Complex<Triple> w, Table<N> 
 // that distance, as both are for a target on the continuation of an edge,
 // takes panel_moments, with lane the caller's place in a SIMD group that
 // shares the pair; lane < 0 is a thread on its own, which returns 4 there
-// and leaves the pair to such a group. Returns 2 for a root within 1e-10 of
+// and leaves the pair to such a group. Returns 2 for a z within 1e-10 of
 // [-1,1], where the edge's share is not determined.
 template <int N>
 static inline int moments(Triple a, Triple b, Complex<Triple> w, Table<N> table, int lane, thread Triple *H,
@@ -445,7 +446,7 @@ static inline int moments(Triple a, Triple b, Complex<Triple> w, Table<N> table,
     const Triple one = Triple{1, 0, 0}, zero = Triple{0, 0, 0};
     const Triple za = (a.h < 0 ? -a : a) - one, wa = (w.x.h < 0 ? -w.x : w.x) - one;
     const float dz = length(float2(max(za.h, 0.0f), b.h)), dw = length(float2(max(wa.h, 0.0f), w.y.h));
-    if (!(dz >= 1e-10f && dw >= 1e-10f)) return 2;
+    if (!(dz >= 1e-10f && dw > 0)) return 2;
     if (!(length(float2(1 - a.h, b.h)) + length(float2(1 + a.h, b.h)) <= 2.12f && b.h >= 0.01f * dz &&
           length(float2(1 - w.x.h, w.y.h)) + length(float2(1 + w.x.h, w.y.h)) <= 2.12f && w.y.h >= 0.01f * dw))
         return lane < 0 ? 4 : panel_moments(a, b, w, table, lane, H, I);
@@ -512,7 +513,7 @@ static inline int moments(Triple a, Triple b, Complex<Triple> w, Table<N> table,
 // floats: the base nodes (3,3,N); the Legendre coefficients of the nodes'
 // first two coordinates as a complex number (3,2,N); the same two
 // coordinates of the derivative at the nodes, in pairs (2,2,N); the two
-// ends' first two coordinates (3,2,2).
+// ends (3,3,2).
 template <int N> struct Edge {
     const threadgroup float *nodes, *coefficients, *derivative, *ends;
 };
@@ -574,6 +575,8 @@ static int ssq(Table<N> table, Edge<N> edge, Complex<Triple> ty, Triple ta, Pair
     const Complex<Pair> polish = Complex<Pair>{narrow(residual.x), narrow(residual.y)} / slope;
     w = w - Complex<Triple>{wide(polish.x), wide(polish.y)};
     if (!(isfinite(w.x.h) && isfinite(w.y.h))) return 1;
+    // Right above a straight edge both sides give the same angle, and the moments need one.
+    if (fabs(w.y.h) < 1e-15f) w.y = Triple{w.y.h < 0 ? -1e-15f : 1e-15f, 0, 0};
 
     // Only positive widths enter the moments. The signed root keeps the phase.
     const Triple a = wide(za), b = wide(zb.h < 0 ? -zb : zb);
@@ -582,6 +585,17 @@ static int ssq(Table<N> table, Edge<N> edge, Complex<Triple> ty, Triple ta, Pair
     Triple H[N], I[N];
     const int status = moments(a, b, above, table, lane, H, I);
     if (status) return status;
+
+    // Y = (t-w) Q, with Q(t) = sum_k quotient_k P_k(t), quotient_k = alpha_k b_{k+1} from Clenshaw's b at w.
+    const Complex<Pair> v = Complex<Pair>{narrow(w.x), narrow(w.y)}, none = Complex<Pair>{Pair{0, 0}, Pair{0, 0}};
+    Complex<Pair> b1 = none, b2 = none, quotient[N - 1], sums[2] = {none, none};
+    for (int k = N - 1; k > 0; --k) {
+        const Complex<Pair> b0 = cp[k] + narrow(load(table.alpha + 3 * k)) * (v * b1) - narrow(load(table.beta + 3 * k + 3)) * b2;
+        b2 = b1;
+        b1 = b0;
+        quotient[k - 1] = narrow(load(table.alpha + 3 * k - 3)) * b0;
+        sums[(k - 1) % 2] = sums[(k - 1) % 2] + quotient[k - 1];
+    }
 
     Triple first = zero, dual = zero;
     float smooth = 0;
@@ -612,21 +626,55 @@ static int ssq(Table<N> table, Edge<N> edge, Complex<Triple> ty, Triple ta, Pair
             const Pair p1 = narrow(y1), p2 = narrow(y2), gap = narrow(up * (t - w.x));
             const threadgroup float *dy = edge.derivative + 4 * node;
             const Pair turn = (Pair{dy[2], dy[3]} * p1 - Pair{dy[0], dy[1]} * p2) / (p1 * p1 + p2 * p2);
-            const Pair h = up * (turn - wq / (gap * gap + wq2));
+            Pair h = up * (turn - wq / (gap * gap + wq2));
+            if (down * down * (gap.h * gap.h + wq.h * wq.h) < 1e-4f) {
+                // Next to w both are rounding: Im(Q'/Q) itself.
+                Complex<Pair> value = none, slope = none;
+                Pair p = Pair{1, 0}, before = Pair{0, 0}, dp = before, dbefore = before;
+                for (int k = 0; k < N - 1; ++k) {
+                    value = value + p * quotient[k];
+                    slope = slope + dp * quotient[k];
+                    const Pair next = narrow(load(table.alpha + 3 * k)) * (narrow(t) * p) - narrow(load(table.beta + 3 * k)) * before;
+                    const Pair dnext = dbefore + float(2 * k + 1) * p;
+                    before = p;
+                    p = next;
+                    dbefore = dp;
+                    dp = dnext;
+                }
+                h = (slope / value).y;
+            }
             smooth += table.wgl[3 * node] * h.h;
             first = first + (A * G) * wide(h);
             dual = dual + B * G;
         }
     }
-    // The change of arg Y is the angle between the projected ends up to whole
+    // The edge's polynomial misses the vertices a little, and near a vertex the angle feels it. Its own ends are (t-w) Q(t) at
+    // t = -1 and 1: right above a vertex, where all of them are rounding, their angle still cancels that of t-w. The way from
+    // there to the vertices, lift, has its own 1+a/r.
+    const Triple one = Triple{1, 0, 0};
+    const Complex<Triple> gap[2] = {{-one - w.x, -w.y}, {one - w.x, -w.y}}; // t-w
+    const Complex<Pair> Q[2] = {sums[0] - sums[1], sums[0] + sums[1]};
+    Complex<Triple> last[2];
+    Triple lift = zero;
+    for (int side = 0; side < 2; ++side) {
+        const threadgroup float *at = edge.ends + 9 * side;
+        last[side] = Complex<Triple>{up * gap[side].x, up * gap[side].y} *
+                     Complex<Triple>{wide(Q[side].x), wide(Q[side].y)};
+        Complex<Triple> y = Complex<Triple>{up * (load(at) - ty.x), up * (load(at + 3) - ty.y)};
+        if (y.x.h == 0 && y.y.h == 0) y = Complex<Triple>{Triple{3e-15f, 0, 0}, Triple{4e-15f, 0, 0}}; // the same for both edges
+        const Triple tall = up * (load(at + 6) - ta), size2 = norm2(y), r = root(size2 + tall * tall);
+        const Triple weight = tall.h < 0 ? (size2 / r) / (r - tall) : one + tall / r;
+        const Triple way = weight * arctangent(y.y * last[side].x - y.x * last[side].y, y.x * last[side].x + y.y * last[side].y);
+        lift = side ? lift + way : -way;
+    }
+    // The change of arg Y is the angle between those ends up to whole
     // turns, which its estimate from h and the root settles.
-    const Complex<Triple> from = Complex<Triple>{up * (load(edge.ends) - ty.x), up * (load(edge.ends + 3) - ty.y)};
-    const Complex<Triple> to = Complex<Triple>{up * (load(edge.ends + 6) - ty.x), up * (load(edge.ends + 9) - ty.y)};
+    const Complex<Triple> from = last[0], to = last[1];
     const Triple ang = arctangent(to.y * from.x - to.x * from.y, to.x * from.x + to.y * from.y);
-    const float est = atan2(-w.y.h, -1 - w.x.h) - atan2(-w.y.h, 1 - w.x.h) - smooth;
+    const float est = atan2(-w.y.h, gap[0].x.h) - atan2(-w.y.h, gap[1].x.h) - smooth;
     const float turns = rint((-est - ang.h) * 0.159154943f);
     const Triple two_pi = Triple{6.28318548f, -1.74845553e-07f, -6.86049804e-15f};
-    const Triple total = -(ang + turns * two_pi) - first - (lower ? -dual : dual);
+    const Triple total = -(ang + turns * two_pi) - first - (lower ? -dual : dual) - lift;
     value = narrow(total);
     return isfinite(value.h) && isfinite(value.l) ? 0 : 3;
 }
@@ -717,7 +765,7 @@ static void evaluate(const device int *offsets, const device float2 *tx, const d
 {
     const int start = offsets[patch], count = offsets[patch + 1] - start;
     if (count <= 0) return;
-    const int Q = rows_per_node * N, per_edge = 19 * N + 12;
+    const int Q = rows_per_node * N, per_edge = 19 * N + 18;
     const Table<N> table = table_of<N>(constants);
     const Frame frame = frame_of(gauge + 3 * patch);
     const Vector q = Vector{narrow(frame.q.x), narrow(frame.q.y), narrow(frame.q.z)};
@@ -747,9 +795,10 @@ static void evaluate(const device int *offsets, const device float2 *tx, const d
             const int v = u - 3 * N, e = v / 2, side = v - 2 * e;
             const uint at = 3 * (2 * (3 * patch + uint(e)) + uint(side));
             const Point x = point(ends + at, ends_low + at);
-            threadgroup float *out = edges + e * per_edge + 19 * N + 6 * side;
+            threadgroup float *out = edges + e * per_edge + 19 * N + 9 * side;
             store(out, dot(frame.u, x));
             store(out + 3, dot(frame.v, x));
+            store(out + 6, dot(frame.q, x));
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -922,7 +971,7 @@ static void evaluate(const device int *offsets, const device float2 *tx, const d
                      uint self [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]], \
                      uint lane [[thread_index_in_simdgroup]])                                                 \
     {                                                                                                         \
-        threadgroup float edges[3 * (19 * order + 12)];                                                       \
+        threadgroup float edges[3 * (19 * order + 18)];                                                       \
         threadgroup float scratch[6 * (BATCH > 16 * order ? BATCH : 16 * order)];                             \
         threadgroup float2 sums[BATCH];                                                                       \
         threadgroup uchar error[BATCH];                                                                       \

@@ -89,10 +89,10 @@ __device__ inline ComplexValue<T> add_term(ComplexValue<T> a, T c, ComplexValue<
     return {fma(c, b.x, a.x), fma(c, b.y, a.y)};
 }
 
-// F = sum_i (x_i(z)-target_i)^2, without complex conjugation.
+// F = r.r with r = x(z)-target, and g = r.r', h = r'.r', all without complex conjugation.
 // Shift the constant term first as in the Linux x86-64 reference.
 template <bool derivative, int terms = 16, class T>
-__device__ ComplexValue<T> evaluate(const T *c, Point3<T> t, ComplexValue<T> z, ComplexValue<T> &fp) {
+__device__ ComplexValue<T> evaluate(const T *c, Point3<T> t, ComplexValue<T> z, ComplexValue<T> &g, ComplexValue<T> &h) {
     ComplexValue<T> x = {c[0] - t.x, 0}, y = {c[16] - t.y, 0}, w = {c[32] - t.z, 0};
     x = x + c[1] * z;
     y = y + c[17] * z;
@@ -120,7 +120,10 @@ __device__ ComplexValue<T> evaluate(const T *c, Point3<T> t, ComplexValue<T> z, 
         pm = p;
         p = next;
     }
-    if (derivative) fp = T(2) * (x * dx + y * dy + w * dw);
+    if (derivative) {
+        g = x * dx + y * dy + w * dw;
+        h = dx * dx + dy * dy + dw * dw;
+    }
     return x * x + y * y + w * w;
 }
 
@@ -162,26 +165,44 @@ template <class T> struct Divisor {
 
 template <class T> constexpr T newton_tolerance = std::is_same_v<T, float> ? T(5.e-7) : T(1.e-15);
 
-template <class T> __device__ int refine(const T *c, Point3<T> t, ComplexValue<T> &z) {
+// A Newton step solves F + 2 r.r' dt + r'.r' dt^2 = 0, as on the CPU and as order 8's does: where a
+// target is in line with a straight edge the two roots of F meet, and the plain step only halves the
+// error. z keeps the sign of side, and |Im z| >= newton_tolerance.
+template <int terms = 16, class T>
+__device__ ComplexValue<T> newton(const T *c, Point3<T> t, T side, ComplexValue<T> &z, ComplexValue<T> &f,
+                                  ComplexValue<T> &g) {
+    ComplexValue<T> h;
+    f = evaluate<true, terms>(c, t, z, g, h);
+    ComplexValue<T> q = principal_sqrt(g * g - h * f);
+    q.y = copysign(fmax(fabs(q.y), T(1.e-30)), q.y);
+    if (signbit(q.y) != signbit(z.y)) q = T(-1) * q;
+    ComplexValue<T> step = Divisor<T>(g + q).divide(T(-1) * f);
+    z = z + step;
+    z.y = copysign(fmax(fabs(z.y), newton_tolerance<T>), side);
+    return step;
+}
+
+// The quadratic leaves out bow |dt|^2 (1+2|dt|/|Im z|). The first step never ends the search.
+template <class T> __device__ bool last_step(int k, T bow, ComplexValue<T> step, ComplexValue<T> z) {
+    T d = hypot(step.x, step.y);
+    return d < newton_tolerance<T> || (k > 1 && bow * d * d * (1 + 2 * d / fabs(z.y)) < newton_tolerance<T>);
+}
+
+template <class T> __device__ int refine(const T *c, Point3<T> t, T bow, ComplexValue<T> &z) {
     constexpr T tolerance = newton_tolerance<T>;
-    ComplexValue<T> prev = z, old = z, fp = {0, 0}, fo = {0, 0}, df;
+    ComplexValue<T> prev = z, old = z, fp = {0, 0}, fo = {0, 0}, g, h;
+    T side = z.y;
+    z.y = copysign(fmax(fabs(z.y), tolerance), side);
     for (int k = 1; k <= 20; ++k) {
-        ComplexValue<T> f = evaluate<true>(c, t, z, df);
-        ComplexValue<T> step;
-        if constexpr (std::is_same_v<T, float>)
-            step = Divisor<float>(df).divide(-1.f * f);
-        else
-            step = (T(-1) * f) / df;
         old = prev;
         fo = fp;
         prev = z;
-        fp = f;
-        z = z + step;
-        if (hypot(step.x, step.y) < tolerance) return k;
+        ComplexValue<T> step = newton(c, t, side, z, fp, g);
+        if (last_step(k, bow, step, z)) return k;
     }
     // Preserve the last two Newton iterates for the Muller fallback.
     for (int k = 21; k <= 40; ++k) {
-        ComplexValue<T> f = evaluate<false>(c, t, z, df);
+        ComplexValue<T> f = evaluate<false>(c, t, z, g, h);
         ComplexValue<T> q = (z - prev) / (prev - old), u = q + ComplexValue<T>{1, 0};
         ComplexValue<T> a = q * f - q * u * fp + q * q * fo;
         ComplexValue<T> b = (T(2) * q + ComplexValue<T>{1, 0}) * f - u * u * fp + q * q * fo;
@@ -209,11 +230,11 @@ using Point32 = Point3<float>;
 // The radius controls coverage only. Larger disks give looser bounds.
 constexpr double radius = 3.5;
 struct Bounds {
-    double value, first, second;
+    double value, first, second, bow;                  // bow bounds |r''|/(2|r'|) on |t| < 1
 };
 
-__device__ Bounds edge_bounds(const double *c) {
-    double linear = 0;
+template <class T> __device__ Bounds edge_bounds(const T *c) {
+    double linear = 0, bow = 0;
     Bounds prev = {1, 0, 0}, p = {radius, 1, 0}, sums = {};
 #pragma unroll
     for (int k = 1; k < 16; ++k) {
@@ -228,21 +249,23 @@ __device__ Bounds edge_bounds(const double *c) {
         Point term = {c[k], c[k + 16], c[k + 32]};
         double size = sqrt(dot(term, term));
         if (k == 1) linear = size;
+        bow += (k - 1) * k * (k + 1) * (k + 2) / 16. * size;
         sums.value = fma(size, p.value, sums.value);
         sums.first = fma(size, p.first, sums.first);
         sums.second = fma(size, p.second, sums.second);
     }
     // Skip the entire edge when the nonlinear derivative bound reaches
     // the linear speed. All threads for this edge then take the same path.
-    if (!(sums.first < 2 * linear)) return {};
+    if (!(sums.first < 2 * linear)) sums = {};
+    sums.bow = bow / linear;
     return sums;
 }
 
 // Test the disk around the last full evaluation point z containing the
 // original chord seed. M bounds |F''| there. See README for the argument.
-__device__ bool same_root(const double *c, Point t, Bounds b, Complex seed, Complex z, Complex df) {
+__device__ bool same_root(const double *c, Point t, Bounds b, Complex seed, Complex z, Complex step, Complex df) {
     Complex diff = z - seed;
-    double d = sqrt(diff.x * diff.x + diff.y * diff.y) + 8.e-15;
+    double d = sqrt(diff.x * diff.x + diff.y * diff.y) + 8 * fmax(1.e-15, hypot(step.x, step.y));
     Point center = {c[0] - t.x, c[16] - t.y, c[32] - t.z};
     double m = 2 * (b.first * b.first + (b.value + sqrt(dot(center, center))) * b.second);
     // A lower bound on |F'(z)| avoids another square root.
@@ -254,21 +277,16 @@ __device__ bool same_root(const double *c, Point t, Bounds b, Complex seed, Comp
 // Only full 16-term steps can accept a result. Leave the input unchanged
 // on rejection so the original solver can restart with its own history.
 __device__ int predict(const double *c, Point t, Bounds b, Complex &seed) {
-    Complex z = seed, df;
-    Complex f = evaluate<true, 5>(c, t, z, df);
-    z = z + (-1. * f) / df;
-    f = evaluate<true, 8>(c, t, z, df);
-    z = z + (-1. * f) / df;
-    Complex step;
-    int k;
-    for (k = 3; k <= 7; ++k) {
-        f = evaluate<true>(c, t, z, df);
-        step = (-1. * f) / df;
-        if (hypot(step.x, step.y) < 1.e-15) break;
-        z = z + step;
-    }
-    if (k > 7 || !same_root(c, t, b, seed, z, df)) return 0;
-    seed = z + step;
+    Complex z = seed, last, step, f, g;
+    newton<5>(c, t, seed.y, z, f, g);
+    newton<8>(c, t, seed.y, z, f, g);
+    int k = 3;
+    do {
+        last = z;
+        step = newton(c, t, seed.y, z, f, g);
+    } while (!last_step(k, b.bow, step, z) && ++k <= 7);
+    if (k > 7 || !same_root(c, t, b, seed, last, step, 2. * g)) return 0;
+    seed = z;
     return k;
 }
 
@@ -391,7 +409,7 @@ __device__ __forceinline__ int solve_root(const T *c, Point3<T> t, const Bounds 
         }
         if (accepted) *accepted = 0;
     }
-    int k = refine(c, t, z);
+    int k = refine(c, t, T(bounds->bow), z);
     level = k ? ellipse.level(z) : 3;
     return k;
 }
@@ -418,10 +436,8 @@ __global__ void __launch_bounds__(128, sizeof(T) == sizeof(float)
     if (lane < N) rule[lane] = gl[lane];
     __syncthreads();
     __shared__ Bounds bounds[3];
-    if constexpr (progressive) {
-        if (lane < 3) bounds[lane] = edge_bounds(poly + 48 * lane);
-        __syncthreads();
-    }
+    if (lane < 3) bounds[lane] = edge_bounds(poly + 48 * lane);
+    __syncthreads();
     if constexpr (polish) {
         __shared__ T lambda[N];
         // The same weights serve all three edges of this patch.

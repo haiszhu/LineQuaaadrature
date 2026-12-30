@@ -144,7 +144,7 @@ int ssqmoments16_apply_gl_one_r64(int64_t n, const double *hi, const double *lo,
  * reuse each matrix load for both moment columns. */
 int ssqmoments16_apply_gl_r64(int64_t n, const double *hi, const double *lo, double *moments)
 {
-    if (n != 16 && n != 24) return 1;
+    if (n != 8 && n != 16 && n != 24) return 1;
     if (apply_symmetric(n,hi,lo,moments)) return 0;
     double result[48];
     for (int row=0; row<n; row+=4) {

@@ -1,4 +1,4 @@
-// Order 8 on Metal: the solid angle of a patch from its three edges.
+// Order 8 on Metal: the solid angle of a patch from its three edges. Order 4 has the edges without the swap in angle_vr4.metal.
 
 // The argument of a, as quarter turns and the rest: a sum of these has the
 // error of its small parts only.
@@ -11,10 +11,19 @@ inline float whole_angle(float2 a, float sign, thread int &quarters)
     return sign * atan(a.y / a.x);
 }
 
+// (1+Z/R) times the angle from the end of the edge's polynomial to its vertex, both less the target.
+inline float to_vertex(float3 r, float2 end)
+{
+    const float distance = length(r), size2 = dot(r.xy, r.xy);
+    const float2 a = cmul(size2 > 0 ? r.xy : float2(0.6f, 0.8f), conj(end)); // any direction, the same for both of its edges
+    return atan2(a.y, a.x) * (r.z < 0 ? size2 / (distance * (distance - r.z)) : r.z > 0 ? 1 + r.z / distance : 1);
+}
+
 // The angle: with the target's gauge along e3 the edge is gamma = X+iY at
 // height Z, and adds
 //   -int Im(gamma'/gamma) (1+Z/R) dt.
-// The first part is the change of arg gamma, exact from the ends. The second
+// The first part is the change of arg gamma between the ends of the edge's
+// polynomial, and to_vertex has the way from there to the vertices. The second
 // has the poles w and conj(w) of the projected root gamma(w) = 0. With H =
 // R^2/|t-z|^2, G = Z/sqrt(H) and c = G(w) it gives
 //   -sum lambda (G Im(gamma'/gamma) - Im(c/(t-w))) - Im(c J),
@@ -26,12 +35,12 @@ inline float whole_angle(float2 a, float sign, thread int &quarters)
 //   G Im(Q'/Q) + Im((G-G(w))/(t-w)),
 // and the divided differences of the polynomials Z and H have no difference of
 // close numbers. Nor has H itself, the quotient of R^2 by (t-z)(t-conj(z)).
-inline bool swapped_angle(thread const float3 *c, float2 z, float t0, thread const float *t, float2 first, float2 last,
+inline bool swapped_angle(thread const float3 *c, float2 z, float t0, thread const float *t, float3 first, float3 last,
                           thread const float *lambda, thread const float *h, thread const float *slope,
                           thread const float3 *r, thread float &omega, thread int &quarters)
 {
     const float a = z.x, b = z.y;
-    const float2 along = last - first;
+    const float2 along = last.xy - first.xy;
     float2 w(a, first.y * along.x - first.x * along.y > 0 ? -b : b), step = 0;
     float3 pr, pi, dr, di;
     // On the side of the chord on which the target lies, w starts at z or conj(z).
@@ -43,35 +52,36 @@ inline bool swapped_angle(thread const float3 *c, float2 z, float t0, thread con
     // Right above a straight edge both sides give the same angle.
     if (abs(w.y) < 1e-12f) w.y = w.y < 0 ? -1e-12f : 1e-12f;
 
-    float quotient[15];
-    float2 hw = 0, zw = c[7].z;
-    quotient[13] = quotient[14] = 0;
-    for (int k = 12; k >= 0; --k) {
+    enum { D = NG - 1 };                            // the edge's degree
+    float quotient[2 * D + 1];
+    float2 hw = 0, zw = c[D].z;
+    quotient[2 * D - 1] = quotient[2 * D] = 0;
+    for (int k = 2 * D - 2; k >= 0; --k) {
         float f = 0;
-        for (int i = max(k - 5, 0); i <= min(k + 2, 7); ++i) f += dot(c[i], c[k + 2 - i]);
+        for (int i = max(k + 2 - D, 0); i <= min(k + 2, int(D)); ++i) f += dot(c[i], c[k + 2 - i]);
         quotient[k] = f + 2 * a * quotient[k + 1] - (a * a + b * b) * quotient[k + 2];
         hw = cmul(hw, w) + float2(quotient[k], 0);
     }
-    for (int k = 6; k >= 0; --k) zw = cmul(zw, w) + float2(c[k].z, 0);
+    for (int k = D - 1; k >= 0; --k) zw = cmul(zw, w) + float2(c[k].z, 0);
     const float2 root = csqrt(hw), cz = cdiv(zw, root);
 
     float sum = 0;
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < NG; ++i) {
         const float2 delta(t[i] - w.x, -w.y);
         const float s = sqrt(h[i]), g = r[i].z / s, d2 = dot(delta, delta);
         if (d2 > 0.1f) {
             sum -= lambda[i] * (slope[i] * g - cmul(cz, conj(delta)).y / d2);
             continue;
         }
-        float2 q = 0, value = 0, dq = 0, dz = 0, p = c[7].z, dh = 0, v = quotient[12];
-        for (int k = 6; k >= 0; --k) {
+        float2 q = 0, value = 0, dq = 0, dz = 0, p = c[D].z, dh = 0, v = quotient[2 * D - 2];
+        for (int k = D - 1; k >= 0; --k) {
             q = cmul(q, w) + c[k + 1].xy;
             dq = dq * t[i] + value;
             value = value * t[i] + q;
             dz = dz * t[i] + p;
             p = cmul(p, w) + float2(c[k].z, 0);
         }
-        for (int k = 11; k >= 0; --k) {
+        for (int k = 2 * D - 3; k >= 0; --k) {
             dh = dh * t[i] + v;
             v = cmul(v, w) + float2(quotient[k], 0);
         }
@@ -85,7 +95,17 @@ inline bool swapped_angle(thread const float3 *c, float2 z, float t0, thread con
     const float2 p1 = -u1 * d + float2(b * b, 0) + (s * r1) * cz, p2 = u2 * d + float2(b * b, 0) + (s * r2) * cz;
     float2 turn = cmul(cmul(p1, conj(p2)), cmul(float2((t0 - 1) + w.x, w.y), float2((t0 + 1) + w.x, -w.y)));
     float theta = whole_angle(turn, s, quarters);
-    turn = cmul(last, conj(first));
+    // The polynomial misses the vertices, and its ends belong to w: above a vertex their angle cancels that of w. The way from
+    // there to the vertex is added with its own 1+Z/R, so that the patches still close.
+    const float2 to1(-((t0 - 1) + w.x), -w.y), to0(-((t0 + 1) + w.x), -w.y); // 1-w and -1-w
+    float2 q = 0, end1 = 0, end0 = 0;
+    for (int k = D - 1; k >= 0; --k) {
+        q = cmul(q, w) + c[k + 1].xy;
+        end1 = end1 * (1 - t0) + q;
+        end0 = end0 * (-1 - t0) + q;
+    }
+    turn = cmul(cmul(to1, conj(to0)), cmul(end1, conj(end0)));
+    omega -= to_vertex(last, cmul(to1, end1)) - to_vertex(first, cmul(to0, end0));
     theta += whole_angle(turn, 1, quarters);
     if (turn.x < 0 && (turn.y < 0) != (w.y < 0)) quarters += w.y < 0 ? -4 : 4;
     // The angle jumps by 4 pi right under an edge, where the face beyond a right
@@ -95,39 +115,55 @@ inline bool swapped_angle(thread const float3 *c, float2 z, float t0, thread con
     return length(step) <= 1e-3f * abs(w.y) + 1e-6f;
 }
 
+// (1+Z/R)/|gamma|^2 of a node, for Z < 0 without the difference.
+inline float above(float3 r, float distance)
+{
+    return r.z < 0 ? 1 / (distance - r.z) : (distance + r.z) / dot(r.xy, r.xy);
+}
+// The angle of an edge that does not take the swap, by its plain nodes.
+inline float plain_angle(device const Patch &p, constant Tables &t, int e, Point x, int level, thread const float3 *r,
+                         thread const float *r2);
+#if ORDER == 8
+inline float plain_angle(device const Patch &p, constant Tables &t, int e, Point, int, thread const float3 *r,
+                         thread const float *r2)
+{
+    float omega = 0;
+    for (int i = 0; i < 8; ++i) {
+        const float3 d = load(p.dy[8 * e + i]);
+        const float distance = sqrt(r2[i]);
+        omega -= (d.y * r[i].x - d.x * r[i].y) * (t.w[i] / distance) * above(r[i], distance);
+    }
+    return omega;
+}
+#endif
+
 // An edge's part of the angle, omega less quarters times pi/2. lambda, tau and h are the swap's, for level 4. false if the
 // root of the projected edge was not found.
 inline bool edge_angle(device const Patch &p, constant Tables &t, int e, Point x, int level, float t0, float2 z,
                        thread const float3 *c, thread const float3 *r, thread const float *r2, thread const float *lambda,
                        thread const float *tau, thread const float *h, thread float &omega, thread int &quarters)
 {
-    float slope[8];
-    for (int i = 0; i < 8; ++i) {
-        device const float *d = p.dy[8 * e + i];
-        slope[i] = d[1] * r[i].x - d[0] * r[i].y;
-    }
+    float slope[NG];
     omega = 0;
     quarters = 0;
-    if (level == 0) {
-        for (int i = 0; i < 8; ++i) {
-            // (1+Z/R)/|gamma|^2, for Z < 0 without the difference.
-            const float height = r[i].z, distance = sqrt(r2[i]), w = t.w[i] / distance;
-            omega -= slope[i] * w * (height < 0 ? 1 / (distance - height)
-                                                : (distance + height) / dot(r[i].xy, r[i].xy));
-        }
+    if (level < 4) {
+        omega = plain_angle(p, t, e, x, level, r, r2);
         return true;
     }
-    for (int i = 0; i < 8; ++i) slope[i] /= dot(r[i].xy, r[i].xy);
+    for (int i = 0; i < NG; ++i) {
+        device const float *d = p.dy[NG * e + i];
+        slope[i] = (d[1] * r[i].x - d[0] * r[i].y) / dot(r[i].xy, r[i].xy);
+    }
     const int from = (e + 2) % 3;
     const float3 first = (load(p.corner[from]) - x.hi) + (load(p.corner_lo[from]) - x.lo),
                  last = (load(p.corner[e]) - x.hi) + (load(p.corner_lo[e]) - x.lo);
-    return swapped_angle(c, z, t0, tau, first.xy, last.xy, lambda, h, slope, r, omega, quarters);
+    return swapped_angle(c, z, t0, tau, first, last, lambda, h, slope, r, omega, quarters);
 }
 
 #if SEPARATE
 // Step 6: omega(m). A target on the patch, group 4, has the mean of the two sides. One that is on another piece of a cut patch,
 // self but not in group 4, has it only where the angle came out on the far side.
-kernel void angles8(device const Patch *patches [[buffer(0)]], device const packed_float3 *x [[buffer(1)]],
+kernel void NAME(angles, ORDER)(device const Patch *patches [[buffer(0)]], device const packed_float3 *x [[buffer(1)]],
                     device const packed_float3 *x_lo [[buffer(2)]], device const int2 *pairs [[buffer(3)]],
                     device const int *group [[buffer(4)]], constant Tables &tables [[buffer(5)]],
                     device const int *self [[buffer(6)]], device const packed_float3 *roots [[buffer(7)]],
@@ -142,8 +178,8 @@ kernel void angles8(device const Patch *patches [[buffer(0)]], device const pack
     for (int e = 0; e < 3; ++e) {
         const int level = levels[3 * id + e];
         const float3 root = roots[3 * id + e];
-        float3 r[8], c[8];
-        float r2[8], lambda[8], tau[8], d2[8], h[8], omega;
+        float3 r[NG], c[NG];
+        float r2[NG], lambda[NG], tau[NG], d2[NG], h[NG], omega;
         int quarters;
         edge_nodes(p, e, t, r, r2);
         if (level == 4) {

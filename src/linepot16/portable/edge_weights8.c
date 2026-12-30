@@ -106,6 +106,11 @@ INLINE void pair_root(int nv, const edge_nodes *q, const double *a, double zr, d
         s->lr[i] = lr[i] = p;
     }
     for (int c = 0; c < 3; ++c) s->z[c] = csum(nv, lr, li, s->r[c]);
+    /* Restore r(z).r(z) = 0: the real part at right angles to the imaginary one, and as long. */
+    double ab = 0, bb = 0, aa = 0;
+    for (int c = 0; c < 3; ++c) { ab += s->z[c][0]*s->z[c][1]; bb += s->z[c][1]*s->z[c][1]; }
+    for (int c = 0; c < 3; ++c) { s->z[c][0] -= ab/bb*s->z[c][1]; aa += s->z[c][0]*s->z[c][0]; }
+    for (int c = 0; c < 3; ++c) s->z[c][0] *= sqrt(bb/fmax(aa, 1e-32*bb));
     s->z[3] = a[0]*s->z[0] + a[1]*s->z[1] + a[2]*s->z[2];
     s->z[4] = csum(nv, lr, li, hn);
 }

@@ -28,15 +28,16 @@ module solidangle16_kernels_mod
       complex(c_double_complex), intent(in) :: seed(*)
       complex(c_double_complex), intent(inout) :: roots(*)
     end function
-    ! The three sums of one target with rfc = 4 on the n nodes sx, with gamma' = dgamma, |r| and a = qhat.r:
-    ! sums = [w.h, w1.(a h/|r|), w12.(|t-z| a/|r|)] and h = Im(gamma'/gamma - 1/(t-root)).
-    integer(c_int) function root_sums(n,tx,sx,e1,e2,qhat,dgamma,t,w,w1,w12,z,root,sums) &
+    ! For one target with rfc = 4, from the n nodes sx: sums = [w.hh, int Im(gamma'/gamma) (a/r) dt], as in the plain code, with
+    ! dgamma = gamma', hh = Im(gamma'/gamma - 1/(t-root)) and J = sum w12 (t-conj(root)), w12 the weights of
+    ! 1/(|t-z| |t-root|^2). No node may be next to the root.
+    integer(c_int) function root_sums(n,tx,sx,e1,e2,qhat,dgamma,beta,t,w,w1,w12,z,root,sums) &
          bind(C,name='solidangle16_root_sums_r64')
       import :: c_int, c_int64_t, c_double, c_double_complex
       integer(c_int64_t), value :: n
-      real(c_double), intent(in) :: tx(*),sx(*),e1(*),e2(*),qhat(*),t(*),w(*),w1(*),w12(*)
+      real(c_double), intent(in) :: tx(*),sx(*),e1(*),e2(*),qhat(*),beta(*),t(*),w(*),w1(*),w12(*)
       complex(c_double_complex), intent(in) :: dgamma(*),z,root
-      real(c_double), intent(out) :: sums(3)
+      real(c_double), intent(inout) :: sums(2)
     end function
   end interface
 end module

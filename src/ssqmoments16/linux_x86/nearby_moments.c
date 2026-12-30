@@ -224,13 +224,15 @@ static int prepare_dual(int64_t n, double a, double b, double p, double q,
                         dual_seed *out, vcdd *wx, vcdd *arg)
 {
     b = fabs(b); q = fabs(q);
-    if (!(n>=2 && n<=24 && fabs(a)>=1e-8 && fabs(a)<=1.1 && b>=0.002 && b<=0.25 && q>=0.001)) return 0;
+    /* At 8 nodes the recurrence is short, and the weights need the moments only to an absolute error. */
+    if (n == 8 ? !(fabs(a)<=1.5 && b>=0.002 && b<=0.7 && q>=0.001)
+               : !(n>=2 && n<=24 && fabs(a)>=1e-8 && fabs(a)<=1.1 && b>=0.002 && b<=0.25 && q>=0.001)) return 0;
     double dx = p-a, dy = q-b;
     double delta_re = dx*dx-dy*(q+b), delta_im = 2*dx*q;
     /* eta = |(w-a)^2 + b^2| / b^2. Keep the low eight terms in double-double. */
     const double delta2 = delta_re*delta_re + delta_im*delta_im, b4 = (b*b)*(b*b);
     if (!(delta2 <= (0.15*0.15)*b4)) return 0;
-    if (dx*dx+dy*dy < 1e-26) return 0;
+    if (n != 8 && dx*dx+dy*dy < 1e-26) return 0;
 
     single_seed seed = seed_single(a, b);
 
